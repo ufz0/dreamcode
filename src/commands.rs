@@ -156,7 +156,8 @@ Available commands:
 
 Tips:
   Type / to see command suggestions.
-  Ctrl+R toggles reasoning display. Esc stops generation.
+  Ctrl+O toggles details (reasoning, tool results). Ctrl+R resumes.
+  Esc stops generation.
 
 Just type your message and press Enter to chat with the AI.
 ";

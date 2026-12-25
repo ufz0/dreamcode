@@ -21,11 +21,7 @@ fn user_text_style() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-fn assistant_text_style() -> Style {
-    Style::default().fg(Color::Reset)
-}
-
-pub fn render(f: &mut Frame, app: &App) {
+pub fn render(f: &mut Frame, app: &mut App) {
     let suggestions_height = if app.suggestions.is_empty() {
         0
     } else {
@@ -50,7 +46,7 @@ pub fn render(f: &mut Frame, app: &App) {
     render_status(f, app, chunks[3]);
 }
 
-fn render_messages(f: &mut Frame, app: &App, area: Rect) {
+fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
 
     for msg in &app.messages {
@@ -93,12 +89,7 @@ fn render_messages(f: &mut Frame, app: &App, area: Rect) {
                     )]));
                 }
                 if !msg.content.is_empty() {
-                    for line in msg.content.lines() {
-                        lines.push(Line::from(vec![Span::styled(
-                            line.to_string(),
-                            assistant_text_style(),
-                        )]));
-                    }
+                    lines.extend(crate::markdown::render_markdown(&msg.content));
                 } else if !msg.stopped {
                     // Streaming with no content yet
                     lines.push(Line::from(vec![Span::styled(
@@ -130,16 +121,38 @@ fn render_messages(f: &mut Frame, app: &App, area: Rect) {
                 ]));
             }
             "tool_result" => {
-                for line in msg.content.lines() {
+                if app.show_tool_results {
+                    // Expanded: show the result, capped for readability.
+                    let preview: String = msg.content.chars().take(2000).collect();
+                    let suffix = if msg.content.chars().count() > 2000 {
+                        "\n... [truncated]"
+                    } else {
+                        ""
+                    };
+                    for line in format!("{}{}", preview, suffix).lines() {
+                        lines.push(Line::from(vec![Span::styled(
+                            format!("  {}", line),
+                            Style::default().fg(MUTED).add_modifier(Modifier::DIM),
+                        )]));
+                    }
+                } else {
+                    // Collapsed by default: one dim indicator line.
                     lines.push(Line::from(vec![Span::styled(
-                        format!("  {}", line),
-                        Style::default().fg(MUTED).add_modifier(Modifier::DIM),
+                        format!("  [result: {} chars]", msg.content.chars().count()),
+                        Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
                     )]));
                 }
             }
             _ => {}
         }
         lines.push(Line::from(""));
+    }
+
+    // Clamp scrolling to the available content so it never goes infinite.
+    let max_scroll = lines.len().saturating_sub(area.height as usize);
+    app.max_scroll = max_scroll.min(u16::MAX as usize) as u16;
+    if app.scroll_offset > app.max_scroll {
+        app.scroll_offset = app.max_scroll;
     }
 
     let paragraph = Paragraph::new(lines)
@@ -228,7 +241,7 @@ fn render_status(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(ctx_color),
         ));
         spans.push(Span::styled(
-            "| ctrl+o: reasoning ",
+            "| ctrl+o: details ",
             Style::default().fg(MUTED),
         ));
         if app.can_resume() {

@@ -2,6 +2,7 @@ mod api;
 mod commands;
 mod config;
 mod conversation;
+mod markdown;
 mod skills;
 mod tools;
 mod tui;
@@ -321,16 +322,9 @@ fn handle_api_event(event: ApiEvent, app: &mut App) {
             app.set_status(format!("Running {}...", name));
         }
         ApiEvent::ToolResult { result } => {
-            let preview: String = result.chars().take(500).collect();
-            let suffix = if result.chars().count() > 500 {
-                " ... [truncated]"
-            } else {
-                ""
-            };
-            app.add_message(DisplayMessage::tool_result(format!(
-                "{}{}",
-                preview, suffix
-            )));
+            // Store the full result; the UI collapses it by default and
+            // expands (capped) when details are shown.
+            app.add_message(DisplayMessage::tool_result(result));
             app.clear_status();
         }
         ApiEvent::Done {
@@ -393,8 +387,9 @@ async fn handle_key_event(
             app.should_quit = true;
         }
         KeyCode::Char('o') if key.modifiers.contains(ctrl) => {
-            // Expand/collapse all reasoning blocks.
+            // Expand/collapse all detail blocks (reasoning + tool results).
             app.show_reasoning = !app.show_reasoning;
+            app.show_tool_results = app.show_reasoning;
         }
         KeyCode::Char('r') if key.modifiers.contains(ctrl) => {
             // Resume a generation stopped with Esc.
@@ -459,7 +454,8 @@ async fn handle_key_event(
                     app.suggestion_index -= 1;
                 }
             } else {
-                app.scroll_offset = app.scroll_offset.saturating_add(1);
+                // Inverted: Up shows older content.
+                app.scroll_offset = app.scroll_offset.saturating_sub(1);
             }
         }
         KeyCode::Down => {
@@ -468,7 +464,8 @@ async fn handle_key_event(
                     app.suggestion_index += 1;
                 }
             } else {
-                app.scroll_offset = app.scroll_offset.saturating_sub(1);
+                // Down shows newer content, clamped so it never runs infinite.
+                app.scroll_offset = (app.scroll_offset + 1).min(app.max_scroll);
             }
         }
         KeyCode::Char(c) => app.handle_char(c),
@@ -504,6 +501,12 @@ async fn handle_submit(
                 for msg in messages {
                     app.add_message(DisplayMessage::from_api(&msg));
                     apply_command_effect(&input, msg.content_text(), app);
+                }
+                if input == "/clear" {
+                    // Redraw a genuinely fresh chat in the TUI.
+                    app.messages.clear();
+                    app.scroll_offset = 0;
+                    app.add_message(DisplayMessage::system("New chat started."));
                 }
                 if input == "/quit" || input == "/exit" {
                     app.should_quit = true;

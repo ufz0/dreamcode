@@ -124,7 +124,9 @@ pub struct App {
     pub status: String,
     pub should_quit: bool,
     pub show_reasoning: bool,
+    pub show_tool_results: bool,
     pub scroll_offset: u16,
+    pub max_scroll: u16,
     pub awaiting_response: bool,
     // Streaming state
     pub streaming: bool,
@@ -152,8 +154,10 @@ impl App {
             conversation: Conversation::new(max_context),
             status: String::new(),
             should_quit: false,
-            show_reasoning: false, // reasoning collapsed by default
+            show_reasoning: false,    // reasoning collapsed by default
+            show_tool_results: false, // tool results collapsed by default
             scroll_offset: 0,
+            max_scroll: 0,
             awaiting_response: false,
             streaming: false,
             stream_message_index: None,

@@ -1,0 +1,63 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            ext: ""
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-latest
+            ext: ""
+          - target: x86_64-apple-darwin
+            runner: macos-13
+            ext: ""
+          - target: aarch64-apple-darwin
+            runner: macos-14
+            ext: ""
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            ext: .exe
+          - target: aarch64-pc-windows-msvc
+            runner: windows-latest
+            ext: .exe
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cross linker for Linux arm64
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Build ${{ matrix.target }}
+        run: cargo build --release --target ${{ matrix.target }}
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+
+      - name: Stage asset
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/dreamcode${{ matrix.ext }}" \
+             "dist/dreamcode-${{ matrix.target }}${{ matrix.ext }}"
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" "dist/dreamcode-${{ matrix.target }}${{ matrix.ext }}" --clobber
