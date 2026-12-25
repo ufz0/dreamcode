@@ -276,7 +276,8 @@ async fn run_app(
     loop {
         terminal.draw(|f| tui::ui::render(f, app))?;
 
-        // Animate the spinner while working
+        // Animate the moon continuously; the spinner only while working.
+        app.tick_moon();
         if app.awaiting_response || app.streaming {
             app.tick_spinner();
         }

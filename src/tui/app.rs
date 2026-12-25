@@ -117,6 +117,39 @@ pub const COMMANDS: &[CommandSuggest] = &[
 
 pub const SPINNER_FRAMES: &[&str] = &["|", "/", "-", "\\"];
 
+/// Animated ASCII moon shown in the header. Each frame is five rows;
+/// stars twinkle and the crater pulses between frames.
+pub const MOON_FRAMES: &[&[&str]] = &[
+    &[
+        "  *   .--.       ",
+        "     /   *  \\    ",
+        "  *  |  ()   | * ",
+        "     \\      /    ",
+        "  *   `--'   *   ",
+    ],
+    &[
+        "      .--.  *    ",
+        "  *  /      \\    ",
+        "     |  o    | * ",
+        "  *   \\      /   ",
+        "      `--'       ",
+    ],
+    &[
+        "  *   .--.       ",
+        "     /   *  \\    ",
+        "  *  |  .    |   ",
+        "     \\      /  * ",
+        "        `--'  *  ",
+    ],
+    &[
+        "      .--.       ",
+        "  *  /      \\ *  ",
+        "     |  ()   |   ",
+        "  *   \\      /   ",
+        "        `--'     ",
+    ],
+];
+
 #[derive(Debug)]
 pub struct App {
     pub messages: VecDeque<DisplayMessage>,
@@ -139,6 +172,8 @@ pub struct App {
     pub stream_message_index: Option<usize>,
     // Animation
     pub spinner_frame: usize,
+    pub moon_frame: usize,
+    pub moon_tick: usize,
     // Slash suggestions
     pub suggestions: Vec<CommandSuggest>,
     pub suggestion_index: usize,
@@ -169,6 +204,8 @@ impl App {
             streaming: false,
             stream_message_index: None,
             spinner_frame: 0,
+            moon_frame: 0,
+            moon_tick: 0,
             suggestions: Vec::new(),
             suggestion_index: 0,
             ghost: String::new(),
@@ -263,6 +300,14 @@ impl App {
 
     pub fn tick_spinner(&mut self) {
         self.spinner_frame = (self.spinner_frame + 1) % SPINNER_FRAMES.len();
+    }
+
+    /// Advance the moon animation gently (~5 fps at the event loop rate).
+    pub fn tick_moon(&mut self) {
+        self.moon_tick += 1;
+        if self.moon_tick.is_multiple_of(3) {
+            self.moon_frame = (self.moon_frame + 1) % MOON_FRAMES.len();
+        }
     }
 
     /// Update slash suggestions based on current input.

@@ -6,7 +6,7 @@ use ratatui::{
     Frame,
 };
 
-use super::app::{App, SPINNER_FRAMES};
+use super::app::{App, MOON_FRAMES, SPINNER_FRAMES};
 
 // Design tokens (terminal-safe palette).
 // Amber accent + deep purple header + slate panels give the TUI structure
@@ -38,7 +38,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // header bar
+            Constraint::Length(5), // header bar with animated moon
             Constraint::Min(0),    // messages
             Constraint::Length(suggestions_height),
             Constraint::Length(3), // input (bordered)
@@ -56,6 +56,31 @@ pub fn render(f: &mut Frame, app: &mut App) {
 }
 
 fn render_header(f: &mut Frame, app: &App, area: Rect) {
+    // Fill the whole header with the brand background first.
+    let base = Paragraph::new(" ").style(Style::default().bg(HEADER_BG));
+    f.render_widget(base, area);
+
+    // Animated ASCII moon on the left.
+    let moon_width = 20;
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(moon_width), Constraint::Min(0)])
+        .split(area);
+
+    let frame = MOON_FRAMES[app.moon_frame % MOON_FRAMES.len()];
+    let moon_lines: Vec<Line> = frame
+        .iter()
+        .map(|row| {
+            Line::from(vec![Span::styled(
+                row.to_string(),
+                Style::default().fg(ACCENT),
+            )])
+        })
+        .collect();
+    let moon = Paragraph::new(moon_lines);
+    f.render_widget(moon, chunks[0]);
+
+    // Brand/model/goal info, vertically centered next to the moon.
     let mut spans = vec![
         Span::styled(
             " dreamcode ",
@@ -74,9 +99,13 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(TEXT_DIM),
         ));
     }
-    let paragraph =
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(HEADER_BG).fg(TEXT_DIM));
-    f.render_widget(paragraph, area);
+    let info_area = Rect {
+        y: chunks[1].y + 2,
+        height: 1,
+        ..chunks[1]
+    };
+    let paragraph = Paragraph::new(Line::from(spans));
+    f.render_widget(paragraph, info_area);
 }
 
 fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
