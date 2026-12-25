@@ -351,7 +351,10 @@ impl ApiClient {
             }
 
             let mut byte_stream = response.bytes_stream();
-            let mut buffer = String::new();
+            // Buffer raw bytes and only decode complete SSE events, so a
+            // multi-byte UTF-8 character split across network reads is
+            // never corrupted or dropped.
+            let mut buffer: Vec<u8> = Vec::new();
 
             while let Some(chunk) = byte_stream.next().await {
                 let bytes = match chunk {
@@ -361,15 +364,20 @@ impl ApiClient {
                         return;
                     }
                 };
-                buffer.push_str(&String::from_utf8_lossy(&bytes));
+                buffer.extend_from_slice(&bytes);
 
                 // Parse complete SSE events (separated by a blank line).
-                while let Some(pos) = buffer.find("\n\n") {
-                    let event_text = buffer[..pos].to_string();
-                    buffer = buffer[pos + 2..].to_string();
+                while let Some(pos) = find_event_boundary(&buffer) {
+                    let event_bytes: Vec<u8> = buffer[..pos].to_vec();
+                    buffer = buffer[pos + 2..].to_vec();
+                    let event_text = String::from_utf8_lossy(&event_bytes);
 
                     match parse_sse_event(&event_text) {
-                        SseParse::Event(event) => yield Ok(event),
+                        SseParse::Events(events) => {
+                            for event in events {
+                                yield Ok(event);
+                            }
+                        }
                         SseParse::Done => return,
                         SseParse::Skip => {}
                     }
@@ -377,10 +385,12 @@ impl ApiClient {
             }
 
             // Flush any remaining buffered event.
-            let trimmed = buffer.trim();
-            if !trimmed.is_empty() {
-                if let SseParse::Event(event) = parse_sse_event(trimmed) {
-                    yield Ok(event);
+            if !buffer.is_empty() {
+                let event_text = String::from_utf8_lossy(&buffer);
+                if let SseParse::Events(events) = parse_sse_event(&event_text) {
+                    for event in events {
+                        yield Ok(event);
+                    }
                 }
             }
         }
@@ -401,8 +411,14 @@ fn parse_error_resp(body: &str, status: u16) -> ApiError {
     }
 }
 
+/// Find the blank line separating two SSE events  (the byte index of the
+/// first  of the two newlines).
+fn find_event_boundary(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(2).position(|w| w == b"\n\n")
+}
+
 enum SseParse {
-    Event(StreamEvent),
+    Events(Vec<StreamEvent>),
     Done,
     Skip,
 }
@@ -423,19 +439,13 @@ fn parse_sse_event(text: &str) -> SseParse {
             if chunk.choices.is_empty() {
                 // Usage-only final chunk.
                 if chunk.usage.is_some() {
-                    return SseParse::Event(StreamEvent::Done { usage: chunk.usage });
+                    return SseParse::Events(vec![StreamEvent::Done { usage: chunk.usage }]);
                 }
                 return SseParse::Skip;
             }
 
             let choice = &chunk.choices[0];
-
-            // Tool call deltas take priority.
-            if let Some(tool_calls) = &choice.delta.tool_calls {
-                if !tool_calls.is_empty() {
-                    return SseParse::Event(StreamEvent::ToolCallDelta(tool_calls.clone()));
-                }
-            }
+            let mut events: Vec<StreamEvent> = Vec::new();
 
             let reasoning = choice
                 .delta
@@ -443,20 +453,31 @@ fn parse_sse_event(text: &str) -> SseParse {
                 .clone()
                 .or_else(|| choice.delta.reasoning.clone());
 
+            // Text first, so a chunk carrying both text and tool calls
+            // never loses its content.
             if choice.delta.content.is_some() || reasoning.is_some() {
-                return SseParse::Event(StreamEvent::Delta {
+                events.push(StreamEvent::Delta {
                     content: choice.delta.content.clone(),
                     reasoning,
                 });
             }
 
+            if let Some(tool_calls) = &choice.delta.tool_calls {
+                if !tool_calls.is_empty() {
+                    events.push(StreamEvent::ToolCallDelta(tool_calls.clone()));
+                }
+            }
+
             if let Some(reason) = &choice.finish_reason {
-                return SseParse::Event(StreamEvent::Finish {
+                events.push(StreamEvent::Finish {
                     reason: reason.clone(),
                 });
             }
-            // Empty delta: no displayable content.
-            return SseParse::Skip;
+
+            if events.is_empty() {
+                return SseParse::Skip;
+            }
+            return SseParse::Events(events);
         }
     }
     SseParse::Skip
