@@ -124,9 +124,12 @@ async fn main() -> Result<()> {
     app.current_effort = config.default_reasoning_effort.clone();
 
     // Add welcome message
+    let working_dir  = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "?".to_string());
     app.add_message(DisplayMessage::system(format!(
-        "Welcome to dreamcode!\nModel: {}\nEndpoint: {}\nType / for commands.\n",
-        app.current_model, config.endpoint
+        "Welcome to dreamcode!\nModel: {}\nEndpoint: {}\nWorking directory: {}\nType / for commands.\n",
+        app.current_model, config.endpoint, working_dir
     )));
 
     // If skills are available, add them to conversation
