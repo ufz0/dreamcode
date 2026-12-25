@@ -117,6 +117,14 @@ pub const COMMANDS: &[CommandSuggest] = &[
 
 pub const SPINNER_FRAMES: &[&str] = &["|", "/", "-", "\\"];
 
+/// Byte index of the  char-th character in  s  (  s.len()  past the end).
+fn byte_index_of_char(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
 /// The moon itself: constant ASCII art, five rows. Only the stars and
 /// shine around it change between frames.
 pub const MOON_ROWS: &[&str] = &[
@@ -427,6 +435,33 @@ impl App {
                 .map(|(i, _)| i)
                 .unwrap_or(0);
         }
+    }
+
+    /// Move the cursor to the start of the previous word.
+    pub fn handle_word_left(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut i = self.input[..self.input_cursor].chars().count();
+        while i > 0 && chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        self.input_cursor = byte_index_of_char(&self.input, i);
+    }
+
+    /// Move the cursor to the start of the next word.
+    pub fn handle_word_right(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let n = chars.len();
+        let mut i = self.input[..self.input_cursor].chars().count();
+        while i < n && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        while i < n && chars[i].is_whitespace() {
+            i += 1;
+        }
+        self.input_cursor = byte_index_of_char(&self.input, i);
     }
 
     pub fn handle_right(&mut self) {

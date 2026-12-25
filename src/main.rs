@@ -450,6 +450,26 @@ async fn handle_key_event(
         }
         KeyCode::Backspace => app.handle_backspace(),
         KeyCode::Delete => app.handle_delete(),
+        // Word-wise movement: Opt/Cmd (macOS) and Ctrl (Linux/Windows)
+        // + Left/Right jump between words in the input.
+        KeyCode::Left
+            if key.modifiers.intersects(
+                crossterm::event::KeyModifiers::ALT
+                    | crossterm::event::KeyModifiers::CONTROL
+                    | crossterm::event::KeyModifiers::SUPER,
+            ) =>
+        {
+            app.handle_word_left();
+        }
+        KeyCode::Right
+            if key.modifiers.intersects(
+                crossterm::event::KeyModifiers::ALT
+                    | crossterm::event::KeyModifiers::CONTROL
+                    | crossterm::event::KeyModifiers::SUPER,
+            ) =>
+        {
+            app.handle_word_right();
+        }
         KeyCode::Left => app.handle_left(),
         KeyCode::Right => app.handle_right(),
         KeyCode::Home => app.handle_home(),

@@ -230,11 +230,26 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
                         )]));
                     }
                 } else {
-                    // Collapsed by default: one dim indicator line.
+                    // Collapsed by default: indicator plus a one-line
+                    // preview so the result does not look truncated.
                     lines.push(Line::from(vec![Span::styled(
                         format!("  [result: {} chars]", msg.content.chars().count()),
                         Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
                     )]));
+                    let preview: String = msg
+                        .content
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(80)
+                        .collect();
+                    if !preview.is_empty() {
+                        lines.push(Line::from(vec![Span::styled(
+                            format!("  {}", preview),
+                            Style::default().fg(MUTED).add_modifier(Modifier::DIM),
+                        )]));
+                    }
                 }
             }
             _ => {}
