@@ -6,18 +6,19 @@ use ratatui::{
     Frame,
 };
 
-use super::app::{App, MOON_FRAMES, SPINNER_FRAMES};
+use super::app::{App, MOON_ROWS, MOON_STAR_FRAMES, SPINNER_FRAMES};
 
 // Design tokens (terminal-safe palette).
-// Amber accent + deep purple header + slate panels give the TUI structure
-// instead of a bare minimal look.
+// Amber accent with quiet panels; the header stays transparent so it does
+// not read as a solid block.
 const ACCENT: Color = Color::Indexed(214); // amber
-const HEADER_BG: Color = Color::Indexed(53); // deep purple
 const PANEL_BG: Color = Color::Indexed(236); // dark slate
 const BORDER: Color = Color::Indexed(240); // muted gray border
 const TEXT_DIM: Color = Color::Indexed(250); // light gray for bars
 const MUTED: Color = Color::DarkGray;
 const ERROR: Color = Color::Red;
+const MOON_COLOR: Color = Color::Indexed(223); // pale gold moon
+const STAR_COLOR: Color = Color::Indexed(227); // bright star shine
 
 const MAX_VISIBLE_SUGGESTIONS: usize = 5;
 
@@ -56,27 +57,42 @@ pub fn render(f: &mut Frame, app: &mut App) {
 }
 
 fn render_header(f: &mut Frame, app: &App, area: Rect) {
-    // Fill the whole header with the brand background first.
-    let base = Paragraph::new(" ").style(Style::default().bg(HEADER_BG));
-    f.render_widget(base, area);
-
-    // Animated ASCII moon on the left.
+    // Animated ASCII moon on the left. The moon art is constant; only the
+    // star/shine cells are overlaid per frame.
     let moon_width = 20;
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Length(moon_width), Constraint::Min(0)])
         .split(area);
 
-    let frame = MOON_FRAMES[app.moon_frame % MOON_FRAMES.len()];
-    let moon_lines: Vec<Line> = frame
-        .iter()
-        .map(|row| {
-            Line::from(vec![Span::styled(
-                row.to_string(),
-                Style::default().fg(ACCENT),
-            )])
-        })
-        .collect();
+    let frame = app.moon_frame % MOON_STAR_FRAMES.len();
+    let mut rows: Vec<Vec<char>> = MOON_ROWS.iter().map(|row| row.chars().collect()).collect();
+    let mut star_cells: Vec<(usize, usize)> = Vec::new();
+    for &(row, col, glyph) in MOON_STAR_FRAMES[frame] {
+        if row < rows.len() && col < rows[row].len() {
+            rows[row][col] = glyph;
+            star_cells.push((row, col));
+        }
+    }
+
+    let mut moon_lines: Vec<Line> = Vec::new();
+    for (r, row) in rows.iter().enumerate() {
+        let mut spans: Vec<Span> = Vec::new();
+        let mut current = String::new();
+        let mut current_is_star = false;
+        for (c, ch) in row.iter().enumerate() {
+            let is_star = star_cells.contains(&(r, c));
+            if !current.is_empty() && is_star != current_is_star {
+                spans.push(moon_span(std::mem::take(&mut current), current_is_star));
+            }
+            current_is_star = is_star;
+            current.push(*ch);
+        }
+        if !current.is_empty() {
+            spans.push(moon_span(current, current_is_star));
+        }
+        moon_lines.push(Line::from(spans));
+    }
     let moon = Paragraph::new(moon_lines);
     f.render_widget(moon, chunks[0]);
 
@@ -106,6 +122,11 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     };
     let paragraph = Paragraph::new(Line::from(spans));
     f.render_widget(paragraph, info_area);
+}
+
+fn moon_span(text: String, is_star: bool) -> Span<'static> {
+    let color = if is_star { STAR_COLOR } else { MOON_COLOR };
+    Span::styled(text, Style::default().fg(color))
 }
 
 fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {

@@ -117,37 +117,23 @@ pub const COMMANDS: &[CommandSuggest] = &[
 
 pub const SPINNER_FRAMES: &[&str] = &["|", "/", "-", "\\"];
 
-/// Animated ASCII moon shown in the header. Each frame is five rows;
-/// stars twinkle and the crater pulses between frames.
-pub const MOON_FRAMES: &[&[&str]] = &[
-    &[
-        "  *   .--.       ",
-        "     /   *  \\    ",
-        "  *  |  ()   | * ",
-        "     \\      /    ",
-        "  *   `--'   *   ",
-    ],
-    &[
-        "      .--.  *    ",
-        "  *  /      \\    ",
-        "     |  o    | * ",
-        "  *   \\      /   ",
-        "      `--'       ",
-    ],
-    &[
-        "  *   .--.       ",
-        "     /   *  \\    ",
-        "  *  |  .    |   ",
-        "     \\      /  * ",
-        "        `--'  *  ",
-    ],
-    &[
-        "      .--.       ",
-        "  *  /      \\ *  ",
-        "     |  ()   |   ",
-        "  *   \\      /   ",
-        "        `--'     ",
-    ],
+/// The moon itself: constant ASCII art, five rows. Only the stars and
+/// shine around it change between frames.
+pub const MOON_ROWS: &[&str] = &[
+    "    .---.          ",
+    "   / .-. \\         ",
+    "  | (   ) |        ",
+    "   \\ '-' /         ",
+    "    '---'          ",
+];
+
+/// Star and shine positions per animation frame: (row, column, glyph).
+/// The moon art never changes; only these cells are overlaid.
+pub const MOON_STAR_FRAMES: &[&[(usize, usize, char)]] = &[
+    &[(0, 1, '*'), (0, 15, '*'), (1, 11, '*'), (3, 16, '*')],
+    &[(0, 17, '*'), (2, 0, '*'), (3, 12, '*'), (4, 14, '*')],
+    &[(0, 12, '*'), (1, 0, '*'), (2, 18, '+'), (4, 2, '*')],
+    &[(0, 0, '*'), (2, 14, '*'), (3, 18, '*'), (4, 16, '+')],
 ];
 
 #[derive(Debug)]
@@ -302,11 +288,12 @@ impl App {
         self.spinner_frame = (self.spinner_frame + 1) % SPINNER_FRAMES.len();
     }
 
-    /// Advance the moon animation gently (~5 fps at the event loop rate).
+    /// Advance the moon animation slowly (~1.7 fps at the event loop rate).
+    /// Only the stars and shine change; the moon art stays constant.
     pub fn tick_moon(&mut self) {
         self.moon_tick += 1;
-        if self.moon_tick.is_multiple_of(3) {
-            self.moon_frame = (self.moon_frame + 1) % MOON_FRAMES.len();
+        if self.moon_tick.is_multiple_of(8) {
+            self.moon_frame = (self.moon_frame + 1) % MOON_STAR_FRAMES.len();
         }
     }
 
