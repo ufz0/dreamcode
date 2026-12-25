@@ -76,7 +76,7 @@ impl Conversation {
         // Recalculate tokens
         self.total_tokens = new_messages
             .iter()
-            .map(|m| Self::estimate_tokens(&m.content))
+            .map(|m| Self::estimate_tokens(m.content_text()))
             .sum();
 
         self.messages = new_messages;

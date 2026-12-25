@@ -3,6 +3,7 @@ mod commands;
 mod config;
 mod conversation;
 mod skills;
+mod tools;
 mod tui;
 
 use anyhow::{Context, Result};
@@ -18,10 +19,12 @@ use std::io::{self, Stdout};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-use api::{ApiClient, ChatCompletionRequest, Message, StreamEvent};
+use api::{ApiClient, ChatCompletionRequest, Message, StreamEvent, ToolCall};
 use config::Config;
 use conversation::Conversation;
 use tui::app::{App, DisplayMessage};
+
+const MAX_TOOL_ITERATIONS: usize = 8;
 
 #[derive(Parser)]
 #[command(name = "dreamcode", about = "A CLI coding agent with TUI")]
@@ -43,14 +46,27 @@ struct Cli {
     prompt: Option<String>,
 }
 
-/// Messages sent from API tasks back to the TUI event loop.
+/// Events sent from API tasks back to the TUI event loop.
 #[derive(Debug)]
 enum ApiEvent {
+    /// Start a new streaming display message (no-op when resuming into one).
+    BeginStream,
     Delta {
         content: Option<String>,
         reasoning: Option<String>,
     },
+    /// The model invoked a tool; the task executes it next.
+    ToolCall {
+        name: String,
+        arguments: String,
+    },
+    /// A tool finished; show a preview in the TUI.
+    ToolResult {
+        result: String,
+    },
+    /// Turn complete; carries the full updated conversation.
     Done {
+        messages: Vec<Message>,
         total_tokens: Option<usize>,
     },
     Error(String),
@@ -167,6 +183,7 @@ fn prompt_for_api_key(mut config: Config) -> Result<Config> {
     Ok(config)
 }
 
+/// Non-interactive agent loop: executes tool calls until a final answer.
 async fn run_once(api_client: &ApiClient, config: &Config, prompt: &str) -> Result<()> {
     let models = api_client.list_models().await.unwrap_or_default();
     let model = config
@@ -175,28 +192,52 @@ async fn run_once(api_client: &ApiClient, config: &Config, prompt: &str) -> Resu
         .or_else(|| models.first().map(|m| m.id.clone()))
         .unwrap_or_else(|| "mistral-5-nano".to_string());
 
-    let request = ChatCompletionRequest {
-        model,
-        messages: vec![Message::user(prompt)],
-        reasoning_effort: config.default_reasoning_effort.clone(),
-        max_tokens: None,
-        temperature: None,
-        stream: Some(false),
-    };
+    let tool_defs = tools::definitions();
+    let mut messages = vec![Message::user(prompt)];
 
-    match api_client.chat_completion(&request).await {
-        Ok(response) => {
-            if let Some(choice) = response.choices.first() {
-                print!("{}", choice.message.content);
-                if let Some(reasoning) = &choice.message.reasoning_content {
-                    eprintln!("\n[Reasoning: {}]", reasoning);
-                }
+    for _ in 0..MAX_TOOL_ITERATIONS {
+        let request = ChatCompletionRequest {
+            model: model.clone(),
+            messages: messages.clone(),
+            reasoning_effort: config.default_reasoning_effort.clone(),
+            max_tokens: None,
+            temperature: None,
+            stream: Some(false),
+            tools: Some(tool_defs.clone()),
+        };
+
+        let response = match api_client.chat_completion(&request).await {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
             }
+        };
+
+        let Some(choice) = response.choices.first() else {
+            break;
+        };
+        let msg = &choice.message;
+
+        if let Some(tool_calls) = &msg.tool_calls {
+            messages.push(msg.clone());
+            for tc in tool_calls {
+                eprintln!("[tool] {} {}", tc.function.name, tc.function.arguments);
+                let result = tools::execute(&tc.function.name, &tc.function.arguments).await;
+                messages.push(Message::tool_result(tc.id.clone(), result));
+            }
+            continue;
         }
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
+
+        print!("{}", msg.content_text());
+        if let Some(reasoning) = msg
+            .reasoning_content
+            .clone()
+            .or_else(|| msg.reasoning.clone())
+        {
+            eprintln!("\n[Reasoning: {}]", reasoning);
         }
+        break;
     }
 
     Ok(())
@@ -261,44 +302,75 @@ async fn run_app(
 
 fn handle_api_event(event: ApiEvent, app: &mut App) {
     match event {
+        ApiEvent::BeginStream => {
+            // When resuming, a stream is already active; reuse its message.
+            if !app.streaming {
+                app.begin_stream();
+            }
+        }
         ApiEvent::Delta { content, reasoning } => {
             if app.streaming {
                 app.push_stream_delta(content, reasoning);
             }
         }
-        ApiEvent::Done { total_tokens } => {
-            if !app.streaming {
-                return; // Already stopped or finished.
+        ApiEvent::ToolCall { name, arguments } => {
+            if app.streaming {
+                app.finish_stream_step();
             }
-            // Commit the streamed message to the conversation.
-            if let Some(idx) = app.stream_message_index {
-                if let Some(msg) = app.messages.get(idx) {
-                    let tokens = Conversation::estimate_tokens(&msg.content);
-                    let reasoning = msg.reasoning.clone();
-                    app.conversation
-                        .add_message(Message::assistant(&msg.content, reasoning), tokens);
-                }
+            app.add_message(DisplayMessage::tool_call(&name, &arguments));
+            app.set_status(format!("Running {}...", name));
+        }
+        ApiEvent::ToolResult { result } => {
+            let preview: String = result.chars().take(500).collect();
+            let suffix = if result.chars().count() > 500 {
+                " ... [truncated]"
+            } else {
+                ""
+            };
+            app.add_message(DisplayMessage::tool_result(format!(
+                "{}{}",
+                preview, suffix
+            )));
+            app.clear_status();
+        }
+        ApiEvent::Done {
+            messages,
+            total_tokens,
+        } => {
+            // Sync the conversation with the task's final message list.
+            app.conversation.messages = messages;
+            app.conversation.total_tokens = total_tokens.unwrap_or_else(|| {
+                app.conversation
+                    .messages
+                    .iter()
+                    .map(|m| Conversation::estimate_tokens(m.content_text()))
+                    .sum()
+            });
+            if app.streaming {
+                app.end_stream(false);
+            } else {
+                app.awaiting_response = false;
+                app.cancel_handle = None;
             }
-            if let Some(total) = total_tokens {
-                app.conversation.total_tokens = total;
-            }
-            app.end_stream(false);
             app.clear_status();
         }
         ApiEvent::Error(err) => {
             if app.streaming {
-                // Drop the empty streaming placeholder, then report the error.
+                // Drop an empty streaming placeholder before reporting.
                 if let Some(idx) = app.stream_message_index {
                     let is_empty = app
                         .messages
                         .get(idx)
-                        .map(|m| m.content.is_empty())
+                        .map(|m| m.content.is_empty() && m.reasoning.is_none())
                         .unwrap_or(false);
                     if is_empty {
                         app.messages.remove(idx);
                     }
                 }
                 app.end_stream(false);
+            } else {
+                app.awaiting_response = false;
+                app.cancel_handle = None;
             }
             app.add_message(DisplayMessage::error(format!("API Error: {}", err)));
             app.clear_status();
@@ -314,27 +386,38 @@ async fn handle_key_event(
     tx: &mpsc::UnboundedSender<ApiEvent>,
 ) -> Result<()> {
     let suggestions_visible = !app.suggestions.is_empty();
+    let ctrl = crossterm::event::KeyModifiers::CONTROL;
 
     match key.code {
-        KeyCode::Char('c')
-            if key
-                .modifiers
-                .contains(crossterm::event::KeyModifiers::CONTROL) =>
-        {
+        KeyCode::Char('c') if key.modifiers.contains(ctrl) => {
             app.should_quit = true;
         }
-        KeyCode::Char('r')
-            if key
-                .modifiers
-                .contains(crossterm::event::KeyModifiers::CONTROL) =>
-        {
+        KeyCode::Char('o') if key.modifiers.contains(ctrl) => {
+            // Expand/collapse all reasoning blocks.
             app.show_reasoning = !app.show_reasoning;
+        }
+        KeyCode::Char('r') if key.modifiers.contains(ctrl) => {
+            // Resume a generation stopped with Esc.
+            if app.can_resume() && app.prepare_resume() {
+                app.awaiting_response = true;
+                app.set_status("Resuming...");
+                let handle = spawn_agent_turn(
+                    api_client.clone(),
+                    tx.clone(),
+                    app.current_model.clone(),
+                    app.current_effort.clone(),
+                    app.conversation.messages.clone(),
+                );
+                app.cancel_handle = Some(handle);
+            }
         }
         KeyCode::Esc => {
             if suggestions_visible {
                 app.suggestions.clear();
+                app.ghost.clear();
             } else if app.awaiting_response || app.streaming {
-                // Stop generation: abort the task and keep partial content.
+                // Stop generation: abort the task, keep partial content so
+                // Ctrl+R can continue from it.
                 if let Some(handle) = app.cancel_handle.take() {
                     handle.abort();
                 }
@@ -350,7 +433,7 @@ async fn handle_key_event(
                 }
                 app.end_stream(true);
                 app.clear_status();
-                app.set_status("Stopped");
+                app.set_status("Stopped - ctrl+r to resume");
             }
         }
         KeyCode::Tab => {
@@ -420,7 +503,7 @@ async fn handle_submit(
             commands::CommandResult::Handled { messages } => {
                 for msg in messages {
                     app.add_message(DisplayMessage::from_api(&msg));
-                    apply_command_effect(&input, &msg.content, app);
+                    apply_command_effect(&input, msg.content_text(), app);
                 }
                 if input == "/quit" || input == "/exit" {
                     app.should_quit = true;
@@ -494,46 +577,170 @@ async fn send_to_api(
         }
     }
 
-    // Build request
-    let messages = app.conversation.messages.clone();
-    let request = ChatCompletionRequest {
-        model: app.current_model.clone(),
-        messages,
-        reasoning_effort: app.current_effort.clone(),
-        max_tokens: None,
-        temperature: None,
-        stream: Some(true),
-    };
-
     app.set_status("Thinking...");
     app.awaiting_response = true;
-    app.begin_stream();
 
-    // Spawn streaming API call as a background task
-    let client = api_client.clone();
-    let tx = tx.clone();
-    let handle = tokio::spawn(async move {
-        let mut stream = Box::pin(client.chat_completion_stream(request));
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(StreamEvent::Delta { content, reasoning }) => {
-                    if content.is_some() || reasoning.is_some() {
-                        let _ = tx.send(ApiEvent::Delta { content, reasoning });
+    let handle = spawn_agent_turn(
+        api_client.clone(),
+        tx.clone(),
+        app.current_model.clone(),
+        app.current_effort.clone(),
+        app.conversation.messages.clone(),
+    );
+    app.cancel_handle = Some(handle);
+}
+
+/// Spawn the agent turn: streams the API, executes tool calls, loops until a
+/// final answer, then reports the updated conversation via ApiEvent::Done.
+fn spawn_agent_turn(
+    client: ApiClient,
+    tx: mpsc::UnboundedSender<ApiEvent>,
+    model: String,
+    effort: Option<String>,
+    initial_messages: Vec<Message>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let tool_defs = tools::definitions();
+        let mut messages = initial_messages;
+
+        for _ in 0..MAX_TOOL_ITERATIONS {
+            let _ = tx.send(ApiEvent::BeginStream);
+
+            let request = ChatCompletionRequest {
+                model: model.clone(),
+                messages: messages.clone(),
+                reasoning_effort: effort.clone(),
+                max_tokens: None,
+                temperature: None,
+                stream: Some(true),
+                tools: Some(tool_defs.clone()),
+            };
+
+            let mut stream = Box::pin(client.chat_completion_stream(request));
+            let mut content = String::new();
+            let mut reasoning = String::new();
+            let mut tool_calls: Vec<ToolCall> = Vec::new();
+            let mut total_tokens: Option<usize> = None;
+
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(StreamEvent::Delta {
+                        content: c,
+                        reasoning: r,
+                    }) => {
+                        if let Some(c) = &c {
+                            content.push_str(c);
+                        }
+                        if let Some(r) = &r {
+                            reasoning.push_str(r);
+                        }
+                        let _ = tx.send(ApiEvent::Delta {
+                            content: c,
+                            reasoning: r,
+                        });
+                    }
+                    Ok(StreamEvent::ToolCallDelta(deltas)) => {
+                        for d in deltas {
+                            let idx = d.index;
+                            while tool_calls.len() <= idx {
+                                tool_calls.push(ToolCall::default());
+                            }
+                            if let Some(id) = d.id {
+                                tool_calls[idx].id = id;
+                            }
+                            if let Some(func) = d.function {
+                                if let Some(name) = func.name {
+                                    tool_calls[idx].function.name = name;
+                                }
+                                if let Some(args) = func.arguments {
+                                    tool_calls[idx].function.arguments.push_str(&args);
+                                }
+                            }
+                        }
+                    }
+                    Ok(StreamEvent::Finish { .. }) => {}
+                    Ok(StreamEvent::Done { usage }) => {
+                        if let Some(u) = usage {
+                            total_tokens = Some(u.total_tokens);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(ApiEvent::Error(e.to_string()));
+                        return;
                     }
                 }
-                Ok(StreamEvent::Done { usage }) => {
-                    let total_tokens = usage.map(|u| u.total_tokens);
-                    let _ = tx.send(ApiEvent::Done { total_tokens });
-                    return;
-                }
-                Err(e) => {
-                    let _ = tx.send(ApiEvent::Error(e.to_string()));
-                    return;
-                }
             }
+
+            let has_tool_calls = tool_calls.iter().any(|tc| !tc.function.name.is_empty());
+
+            if has_tool_calls {
+                // Record the assistant tool-call message, execute tools, and
+                // feed results back for the next iteration.
+                let reasoning_field = if reasoning.is_empty() {
+                    None
+                } else {
+                    Some(reasoning.clone())
+                };
+                messages.push(Message {
+                    role: "assistant".to_string(),
+                    content: if content.is_empty() {
+                        None
+                    } else {
+                        Some(content.clone())
+                    },
+                    reasoning_content: reasoning_field.clone(),
+                    reasoning: reasoning_field,
+                    name: None,
+                    tool_calls: Some(tool_calls.clone()),
+                    tool_call_id: None,
+                });
+
+                for tc in &tool_calls {
+                    if tc.function.name.is_empty() {
+                        continue;
+                    }
+                    let _ = tx.send(ApiEvent::ToolCall {
+                        name: tc.function.name.clone(),
+                        arguments: tc.function.arguments.clone(),
+                    });
+                    let result = tools::execute(&tc.function.name, &tc.function.arguments).await;
+                    let _ = tx.send(ApiEvent::ToolResult {
+                        result: result.clone(),
+                    });
+                    messages.push(Message::tool_result(tc.id.clone(), result));
+                }
+                continue;
+            }
+
+            // Final answer: record it and report the full conversation.
+            let reasoning_field = if reasoning.is_empty() {
+                None
+            } else {
+                Some(reasoning)
+            };
+            messages.push(Message {
+                role: "assistant".to_string(),
+                content: if content.is_empty() {
+                    None
+                } else {
+                    Some(content)
+                },
+                reasoning_content: reasoning_field.clone(),
+                reasoning: reasoning_field,
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            });
+            let _ = tx.send(ApiEvent::Done {
+                messages,
+                total_tokens,
+            });
+            return;
         }
-        // Stream ended without Done event.
-        let _ = tx.send(ApiEvent::Done { total_tokens: None });
-    });
-    app.cancel_handle = Some(handle);
+
+        let _ = tx.send(ApiEvent::Error(format!(
+            "Stopped after {} tool iterations.",
+            MAX_TOOL_ITERATIONS
+        )));
+    })
 }

@@ -9,45 +9,109 @@ use crate::config::Config;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub role: String,
-    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl Message {
     pub fn user(content: impl Into<String>) -> Self {
         Self {
             role: "user".to_string(),
-            content: content.into(),
+            content: Some(content.into()),
             reasoning_content: None,
             reasoning: None,
             name: None,
+            tool_calls: None,
+            tool_call_id: None,
         }
     }
 
     pub fn assistant(content: impl Into<String>, reasoning: Option<String>) -> Self {
         Self {
             role: "assistant".to_string(),
-            content: content.into(),
+            content: Some(content.into()),
             reasoning_content: reasoning.clone(),
             reasoning,
             name: None,
+            tool_calls: None,
+            tool_call_id: None,
         }
     }
 
     pub fn system(content: impl Into<String>) -> Self {
         Self {
             role: "system".to_string(),
-            content: content.into(),
+            content: Some(content.into()),
             reasoning_content: None,
             reasoning: None,
             name: None,
+            tool_calls: None,
+            tool_call_id: None,
         }
     }
+
+    pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".to_string(),
+            content: Some(content.into()),
+            reasoning_content: None,
+            reasoning: None,
+            name: None,
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
+        }
+    }
+
+    pub fn content_text(&self) -> &str {
+        self.content.as_deref().unwrap_or("")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ToolCall {
+    #[serde(default)]
+    pub id: String,
+    #[serde(rename = "type", default = "default_function_type")]
+    pub type_: String,
+    #[serde(default)]
+    pub function: FunctionCall,
+}
+
+fn default_function_type() -> String {
+    "function".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FunctionCall {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub arguments: String,
+}
+
+/// Tool specification sent to the API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolSpec {
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub function: ToolFunctionSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolFunctionSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +140,8 @@ pub struct ChatCompletionRequest {
     pub temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<ToolSpec>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +191,23 @@ pub struct StreamDelta {
     pub content: Option<String>,
     pub reasoning_content: Option<String>,
     pub reasoning: Option<String>,
+    pub tool_calls: Option<Vec<StreamToolCallDelta>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StreamToolCallDelta {
+    pub index: usize,
+    pub id: Option<String>,
+    #[serde(rename = "type")]
+    #[allow(dead_code)]
+    pub type_: Option<String>,
+    pub function: Option<StreamFunctionDelta>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StreamFunctionDelta {
+    pub name: Option<String>,
+    pub arguments: Option<String>,
 }
 
 /// Events emitted by the streaming API call.
@@ -134,6 +217,13 @@ pub enum StreamEvent {
     Delta {
         content: Option<String>,
         reasoning: Option<String>,
+    },
+    /// Tool call delta(s) arrived.
+    ToolCallDelta(Vec<StreamToolCallDelta>),
+    /// Finish reason received (stop / tool_calls / ...).
+    Finish {
+        #[allow(dead_code)]
+        reason: String,
     },
     /// Stream finished; usage may be attached.
     Done { usage: Option<Usage> },
@@ -339,6 +429,14 @@ fn parse_sse_event(text: &str) -> SseParse {
             }
 
             let choice = &chunk.choices[0];
+
+            // Tool call deltas take priority.
+            if let Some(tool_calls) = &choice.delta.tool_calls {
+                if !tool_calls.is_empty() {
+                    return SseParse::Event(StreamEvent::ToolCallDelta(tool_calls.clone()));
+                }
+            }
+
             let reasoning = choice
                 .delta
                 .reasoning_content
@@ -351,7 +449,13 @@ fn parse_sse_event(text: &str) -> SseParse {
                     reasoning,
                 });
             }
-            // Finish-reason chunk or empty delta: no displayable content.
+
+            if let Some(reason) = &choice.finish_reason {
+                return SseParse::Event(StreamEvent::Finish {
+                    reason: reason.clone(),
+                });
+            }
+            // Empty delta: no displayable content.
             return SseParse::Skip;
         }
     }

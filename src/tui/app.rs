@@ -14,7 +14,7 @@ impl DisplayMessage {
     pub fn from_api(message: &Message) -> Self {
         Self {
             role: message.role.clone(),
-            content: message.content.clone(),
+            content: message.content_text().to_string(),
             reasoning: message
                 .reasoning_content
                 .clone()
@@ -35,6 +35,24 @@ impl DisplayMessage {
     pub fn system(content: impl Into<String>) -> Self {
         Self {
             role: "system".to_string(),
+            content: content.into(),
+            reasoning: None,
+            stopped: false,
+        }
+    }
+
+    pub fn tool_call(name: &str, arguments: &str) -> Self {
+        Self {
+            role: "tool_call".to_string(),
+            content: format!("{} {}", name, arguments),
+            reasoning: None,
+            stopped: false,
+        }
+    }
+
+    pub fn tool_result(content: impl Into<String>) -> Self {
+        Self {
+            role: "tool_result".to_string(),
             content: content.into(),
             reasoning: None,
             stopped: false,
@@ -116,6 +134,8 @@ pub struct App {
     // Slash suggestions
     pub suggestions: Vec<CommandSuggest>,
     pub suggestion_index: usize,
+    // Ghost text (inline hint for command arguments)
+    pub ghost: String,
     // Cancellation
     pub cancel_handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -140,6 +160,7 @@ impl App {
             spinner_frame: 0,
             suggestions: Vec::new(),
             suggestion_index: 0,
+            ghost: String::new(),
             cancel_handle: None,
         }
     }
@@ -188,7 +209,19 @@ impl App {
         }
     }
 
-    /// Finalize the streaming message.
+    /// Finalize the current streaming display message without ending the
+    /// turn (used between tool iterations; the task keeps running).
+    pub fn finish_stream_step(&mut self) {
+        if let Some(idx) = self.stream_message_index {
+            if let Some(msg) = self.messages.get_mut(idx) {
+                msg.stopped = false;
+            }
+        }
+        self.streaming = false;
+        self.stream_message_index = None;
+    }
+
+    /// Finalize the streaming message and end the turn.
     pub fn end_stream(&mut self, stopped: bool) {
         if let Some(idx) = self.stream_message_index {
             if let Some(msg) = self.messages.get_mut(idx) {
@@ -239,16 +272,81 @@ impl App {
 
     pub fn accept_suggestion(&mut self) {
         if let Some(suggestion) = self.suggestions.get(self.suggestion_index).cloned() {
-            self.input = suggestion.usage.to_string();
+            // Insert just the command name; argument placeholders show as
+            // ghost text instead of being pasted into the input.
+            if suggestion.usage.contains('<') {
+                self.input = format!("{} ", suggestion.name);
+            } else {
+                self.input = suggestion.name.to_string();
+            }
             self.input_cursor = self.input.len();
             self.suggestions.clear();
+            self.update_ghost();
         }
+    }
+
+    /// Ghost text: argument hint shown inline when the input is exactly a
+    /// command that takes arguments (nothing typed after it yet).
+    pub fn update_ghost(&mut self) {
+        self.ghost.clear();
+        let trimmed = self.input.trim_end();
+        for cmd in COMMANDS {
+            if !cmd.usage.contains('<') {
+                continue;
+            }
+            if trimmed == cmd.name || self.input == format!("{} ", cmd.name) {
+                if let Some(pos) = cmd.usage.find('<') {
+                    self.ghost = cmd.usage[pos..].to_string();
+                }
+                return;
+            }
+        }
+    }
+
+    /// Whether the last message is a stopped assistant response that can be
+    /// resumed with Ctrl+R.
+    pub fn can_resume(&self) -> bool {
+        if self.awaiting_response || self.streaming {
+            return false;
+        }
+        self.messages
+            .back()
+            .map(|m| m.role == "assistant" && m.stopped)
+            .unwrap_or(false)
+    }
+
+    /// Prepare to resume a stopped response: reuse the stopped display message
+    /// for new deltas. Returns false when there is nothing (or nothing
+    /// usable) to resume.
+    pub fn prepare_resume(&mut self) -> bool {
+        if !self.can_resume() {
+            return false;
+        }
+        let idx = self.messages.len() - 1;
+        let is_empty = self
+            .messages
+            .get(idx)
+            .map(|m| m.content.is_empty())
+            .unwrap_or(true);
+        if is_empty {
+            // Stopped before producing anything: drop the placeholder and
+            // let the next BeginStream create a fresh message.
+            self.messages.remove(idx);
+            return true;
+        }
+        if let Some(msg) = self.messages.get_mut(idx) {
+            msg.stopped = false;
+        }
+        self.streaming = true;
+        self.stream_message_index = Some(idx);
+        true
     }
 
     pub fn handle_char(&mut self, c: char) {
         self.input.insert(self.input_cursor, c);
         self.input_cursor += c.len_utf8();
         self.update_suggestions();
+        self.update_ghost();
     }
 
     pub fn handle_backspace(&mut self) {
@@ -261,6 +359,7 @@ impl App {
             self.input.remove(prev);
             self.input_cursor = prev;
             self.update_suggestions();
+            self.update_ghost();
         }
     }
 
@@ -268,6 +367,7 @@ impl App {
         if self.input_cursor < self.input.len() {
             self.input.remove(self.input_cursor);
             self.update_suggestions();
+            self.update_ghost();
         }
     }
 
@@ -303,6 +403,7 @@ impl App {
         let input = std::mem::take(&mut self.input);
         self.input_cursor = 0;
         self.suggestions.clear();
+        self.ghost.clear();
         input
     }
 }

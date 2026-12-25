@@ -123,6 +123,20 @@ fn render_messages(f: &mut Frame, app: &App, area: Rect) {
                     )]));
                 }
             }
+            "tool_call" => {
+                lines.push(Line::from(vec![
+                    Span::styled("→ ", Style::default().fg(ACCENT)),
+                    Span::styled(msg.content.clone(), Style::default().fg(MUTED)),
+                ]));
+            }
+            "tool_result" => {
+                for line in msg.content.lines() {
+                    lines.push(Line::from(vec![Span::styled(
+                        format!("  {}", line),
+                        Style::default().fg(MUTED).add_modifier(Modifier::DIM),
+                    )]));
+                }
+            }
             _ => {}
         }
         lines.push(Line::from(""));
@@ -167,6 +181,12 @@ fn render_input(f: &mut Frame, app: &App, area: Rect) {
         app.input.clone(),
         Style::default().fg(Color::Reset),
     ));
+    if !app.ghost.is_empty() {
+        spans.push(Span::styled(
+            app.ghost.clone(),
+            Style::default().fg(MUTED).add_modifier(Modifier::DIM),
+        ));
+    }
     let paragraph = Paragraph::new(Line::from(spans));
     f.render_widget(paragraph, area);
 }
@@ -208,9 +228,15 @@ fn render_status(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(ctx_color),
         ));
         spans.push(Span::styled(
-            "| ctrl+r: reasoning ",
+            "| ctrl+o: reasoning ",
             Style::default().fg(MUTED),
         ));
+        if app.can_resume() {
+            spans.push(Span::styled(
+                "| ctrl+r: resume ",
+                Style::default().fg(ACCENT),
+            ));
+        }
     }
 
     if !app.status.is_empty() {
