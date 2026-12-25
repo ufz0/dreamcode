@@ -1,0 +1,539 @@
+mod api;
+mod commands;
+mod config;
+mod conversation;
+mod skills;
+mod tui;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use crossterm::{
+    event::{self, Event, KeyCode, KeyEventKind},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use futures_util::StreamExt;
+use ratatui::{backend::CrosstermBackend, Terminal};
+use std::io::{self, Stdout};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+use api::{ApiClient, ChatCompletionRequest, Message, StreamEvent};
+use config::Config;
+use conversation::Conversation;
+use tui::app::{App, DisplayMessage};
+
+#[derive(Parser)]
+#[command(name = "dreamcode", about = "A CLI coding agent with TUI")]
+struct Cli {
+    /// Override the API endpoint
+    #[arg(long)]
+    endpoint: Option<String>,
+
+    /// Override the API key
+    #[arg(long)]
+    api_key: Option<String>,
+
+    /// Override the default model
+    #[arg(long)]
+    model: Option<String>,
+
+    /// Non-interactive mode: send a single message and exit
+    #[arg(short, long)]
+    prompt: Option<String>,
+}
+
+/// Messages sent from API tasks back to the TUI event loop.
+#[derive(Debug)]
+enum ApiEvent {
+    Delta {
+        content: Option<String>,
+        reasoning: Option<String>,
+    },
+    Done {
+        total_tokens: Option<usize>,
+    },
+    Error(String),
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    // Load or create config
+    let mut config = Config::load().context("Failed to load config")?;
+
+    // Apply CLI overrides (session-only, not persisted)
+    if let Some(endpoint) = cli.endpoint {
+        config.endpoint = endpoint;
+    }
+    if let Some(api_key) = cli.api_key {
+        config.api_key = api_key;
+    }
+    if let Some(model) = cli.model {
+        config.default_model = Some(model);
+    }
+
+    // First launch: ask for API key
+    if !config.is_configured() {
+        config = prompt_for_api_key(config)?;
+        config.save().context("Failed to save config")?;
+    }
+
+    let api_client = ApiClient::new(config.clone());
+
+    // Non-interactive mode
+    if let Some(prompt) = cli.prompt {
+        return run_once(&api_client, &config, &prompt).await;
+    }
+
+    // Fetch available models
+    let models = api_client.list_models().await.unwrap_or_default();
+    let available_models: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+
+    // Determine default model
+    let default_model = config
+        .default_model
+        .clone()
+        .or_else(|| available_models.first().cloned())
+        .unwrap_or_else(|| "mistral-5-nano".to_string());
+
+    // Determine max context (default: 128k for mistral models)
+    let max_context = config.max_context_tokens.unwrap_or(128_000);
+
+    // Create app
+    let mut app = App::new(default_model, max_context);
+    app.available_models = available_models.clone();
+    app.current_effort = config.default_reasoning_effort.clone();
+
+    // Add welcome message
+    app.add_message(DisplayMessage::system(format!(
+        "Welcome to dreamcode!\nModel: {}\nEndpoint: {}\nType / for commands.\n",
+        app.current_model, config.endpoint
+    )));
+
+    // If skills are available, add them to conversation
+    let all_skills = skills::Skill::load_all();
+    if !all_skills.is_empty() {
+        let skills_text = all_skills
+            .iter()
+            .map(|s| s.to_system_prompt())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let skills_tokens = Conversation::estimate_tokens(&skills_text);
+        app.conversation
+            .add_message(Message::system(skills_text), skills_tokens);
+        app.add_message(DisplayMessage::system(format!(
+            "[Loaded {} skills]",
+            all_skills.len()
+        )));
+    }
+
+    // Run TUI
+    run_tui(api_client, config, app).await?;
+
+    Ok(())
+}
+
+fn prompt_for_api_key(mut config: Config) -> Result<Config> {
+    use std::io::Write;
+
+    println!("Welcome to dreamcode!");
+    println!("No API key found. Please enter your API key.");
+    print!("API Key: ");
+    io::stdout().flush()?;
+
+    let mut api_key = String::new();
+    io::stdin().read_line(&mut api_key)?;
+    config.api_key = api_key.trim().to_string();
+
+    if config.api_key.is_empty() {
+        anyhow::bail!("API key cannot be empty");
+    }
+
+    // Ask if they want to use a different endpoint
+    print!("Endpoint [{}]: ", config.endpoint);
+    io::stdout().flush()?;
+    let mut endpoint = String::new();
+    io::stdin().read_line(&mut endpoint)?;
+    let endpoint = endpoint.trim();
+    if !endpoint.is_empty() {
+        config.endpoint = endpoint.to_string();
+    }
+
+    println!("\nConfig saved to {:?}", Config::config_path()?);
+    println!();
+
+    Ok(config)
+}
+
+async fn run_once(api_client: &ApiClient, config: &Config, prompt: &str) -> Result<()> {
+    let models = api_client.list_models().await.unwrap_or_default();
+    let model = config
+        .default_model
+        .clone()
+        .or_else(|| models.first().map(|m| m.id.clone()))
+        .unwrap_or_else(|| "mistral-5-nano".to_string());
+
+    let request = ChatCompletionRequest {
+        model,
+        messages: vec![Message::user(prompt)],
+        reasoning_effort: config.default_reasoning_effort.clone(),
+        max_tokens: None,
+        temperature: None,
+        stream: Some(false),
+    };
+
+    match api_client.chat_completion(&request).await {
+        Ok(response) => {
+            if let Some(choice) = response.choices.first() {
+                print!("{}", choice.message.content);
+                if let Some(reasoning) = &choice.message.reasoning_content {
+                    eprintln!("\n[Reasoning: {}]", reasoning);
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_tui(api_client: ApiClient, config: Config, mut app: App) -> Result<()> {
+    // Setup terminal
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    // Channel for API events
+    let (tx, mut rx) = mpsc::unbounded_channel::<ApiEvent>();
+
+    let result = run_app(&mut terminal, &api_client, &config, &mut app, &tx, &mut rx).await;
+
+    // Restore terminal
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+
+    result
+}
+
+async fn run_app(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    api_client: &ApiClient,
+    config: &Config,
+    app: &mut App,
+    tx: &mpsc::UnboundedSender<ApiEvent>,
+    rx: &mut mpsc::UnboundedReceiver<ApiEvent>,
+) -> Result<()> {
+    loop {
+        terminal.draw(|f| tui::ui::render(f, app))?;
+
+        // Animate the spinner while working
+        if app.awaiting_response || app.streaming {
+            app.tick_spinner();
+        }
+
+        // Check for API events (non-blocking)
+        while let Ok(event) = rx.try_recv() {
+            handle_api_event(event, app);
+        }
+
+        // Check for terminal events with a short timeout (~15 fps spinner)
+        if event::poll(Duration::from_millis(70))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Press {
+                    handle_key_event(key, app, api_client, config, tx).await?;
+                }
+            }
+        }
+
+        if app.should_quit {
+            return Ok(());
+        }
+    }
+}
+
+fn handle_api_event(event: ApiEvent, app: &mut App) {
+    match event {
+        ApiEvent::Delta { content, reasoning } => {
+            if app.streaming {
+                app.push_stream_delta(content, reasoning);
+            }
+        }
+        ApiEvent::Done { total_tokens } => {
+            if !app.streaming {
+                return; // Already stopped or finished.
+            }
+            // Commit the streamed message to the conversation.
+            if let Some(idx) = app.stream_message_index {
+                if let Some(msg) = app.messages.get(idx) {
+                    let tokens = Conversation::estimate_tokens(&msg.content);
+                    let reasoning = msg.reasoning.clone();
+                    app.conversation
+                        .add_message(Message::assistant(&msg.content, reasoning), tokens);
+                }
+            }
+            if let Some(total) = total_tokens {
+                app.conversation.total_tokens = total;
+            }
+            app.end_stream(false);
+            app.clear_status();
+        }
+        ApiEvent::Error(err) => {
+            if app.streaming {
+                // Drop the empty streaming placeholder, then report the error.
+                if let Some(idx) = app.stream_message_index {
+                    let is_empty = app
+                        .messages
+                        .get(idx)
+                        .map(|m| m.content.is_empty())
+                        .unwrap_or(false);
+                    if is_empty {
+                        app.messages.remove(idx);
+                    }
+                }
+                app.end_stream(false);
+            }
+            app.add_message(DisplayMessage::error(format!("API Error: {}", err)));
+            app.clear_status();
+        }
+    }
+}
+
+async fn handle_key_event(
+    key: crossterm::event::KeyEvent,
+    app: &mut App,
+    api_client: &ApiClient,
+    config: &Config,
+    tx: &mpsc::UnboundedSender<ApiEvent>,
+) -> Result<()> {
+    let suggestions_visible = !app.suggestions.is_empty();
+
+    match key.code {
+        KeyCode::Char('c')
+            if key
+                .modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL) =>
+        {
+            app.should_quit = true;
+        }
+        KeyCode::Char('r')
+            if key
+                .modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL) =>
+        {
+            app.show_reasoning = !app.show_reasoning;
+        }
+        KeyCode::Esc => {
+            if suggestions_visible {
+                app.suggestions.clear();
+            } else if app.awaiting_response || app.streaming {
+                // Stop generation: abort the task and keep partial content.
+                if let Some(handle) = app.cancel_handle.take() {
+                    handle.abort();
+                }
+                if let Some(idx) = app.stream_message_index {
+                    if let Some(msg) = app.messages.get(idx) {
+                        if !msg.content.is_empty() {
+                            let tokens = Conversation::estimate_tokens(&msg.content);
+                            let reasoning = msg.reasoning.clone();
+                            app.conversation
+                                .add_message(Message::assistant(&msg.content, reasoning), tokens);
+                        }
+                    }
+                }
+                app.end_stream(true);
+                app.clear_status();
+                app.set_status("Stopped");
+            }
+        }
+        KeyCode::Tab => {
+            if suggestions_visible {
+                app.accept_suggestion();
+            }
+        }
+        KeyCode::Enter => {
+            let input = app.take_input();
+            if !input.is_empty() {
+                handle_submit(input, app, api_client, config, tx).await;
+            }
+        }
+        KeyCode::Backspace => app.handle_backspace(),
+        KeyCode::Delete => app.handle_delete(),
+        KeyCode::Left => app.handle_left(),
+        KeyCode::Right => app.handle_right(),
+        KeyCode::Home => app.handle_home(),
+        KeyCode::End => app.handle_end(),
+        KeyCode::Up => {
+            if suggestions_visible {
+                if app.suggestion_index > 0 {
+                    app.suggestion_index -= 1;
+                }
+            } else {
+                app.scroll_offset = app.scroll_offset.saturating_add(1);
+            }
+        }
+        KeyCode::Down => {
+            if suggestions_visible {
+                if app.suggestion_index + 1 < app.suggestions.len() {
+                    app.suggestion_index += 1;
+                }
+            } else {
+                app.scroll_offset = app.scroll_offset.saturating_sub(1);
+            }
+        }
+        KeyCode::Char(c) => app.handle_char(c),
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn handle_submit(
+    input: String,
+    app: &mut App,
+    api_client: &ApiClient,
+    config: &Config,
+    tx: &mpsc::UnboundedSender<ApiEvent>,
+) {
+    // Check for slash commands
+    if input.starts_with('/') {
+        let ctx = commands::CommandContext {
+            current_model: app.current_model.clone(),
+            current_effort: app.current_effort.clone(),
+            max_context_tokens: app.conversation.max_context_tokens,
+            available_models: app.available_models.clone(),
+            available_efforts: vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "max".to_string(),
+            ],
+        };
+
+        match commands::handle_command(&input, &ctx) {
+            commands::CommandResult::Handled { messages } => {
+                for msg in messages {
+                    app.add_message(DisplayMessage::from_api(&msg));
+                    apply_command_effect(&input, &msg.content, app);
+                }
+                if input == "/quit" || input == "/exit" {
+                    app.should_quit = true;
+                }
+            }
+            commands::CommandResult::Quit => {
+                app.should_quit = true;
+            }
+            commands::CommandResult::NotACommand => {
+                send_to_api(input, app, api_client, config, tx).await;
+            }
+        }
+        return;
+    }
+
+    // Regular message
+    send_to_api(input, app, api_client, config, tx).await;
+}
+
+fn apply_command_effect(input: &str, response: &str, app: &mut App) {
+    let parts: Vec<&str> = input.split_whitespace().collect();
+    let arg = parts.get(1).copied();
+
+    if response.contains("Model changed to:") {
+        if let Some(model) = arg {
+            app.current_model = model.to_string();
+        }
+    }
+    if response.contains("Reasoning effort set to:") {
+        if let Some(effort) = arg {
+            app.current_effort = Some(effort.to_string());
+        }
+    }
+    if response.contains("Max context set to:") {
+        if let Some(tokens) = arg {
+            if let Ok(t) = tokens.parse::<usize>() {
+                app.conversation.max_context_tokens = t;
+            }
+        }
+    }
+    if response.contains("Conversation cleared") {
+        app.conversation.clear();
+    }
+    if input == "/compact" {
+        let compacted = app.conversation.compact(4);
+        for msg in compacted {
+            app.add_message(DisplayMessage::from_api(&msg));
+        }
+    }
+}
+
+async fn send_to_api(
+    input: String,
+    app: &mut App,
+    api_client: &ApiClient,
+    config: &Config,
+    tx: &mpsc::UnboundedSender<ApiEvent>,
+) {
+    app.add_user_input(&input);
+
+    // Add user message to conversation
+    let user_msg = Message::user(&input);
+    let tokens = Conversation::estimate_tokens(&input);
+    app.conversation.add_message(user_msg, tokens);
+
+    // Check if we should compact
+    if app.conversation.should_compact(config.compact_threshold) {
+        let compacted = app.conversation.compact(4);
+        for msg in compacted {
+            app.add_message(DisplayMessage::from_api(&msg));
+        }
+    }
+
+    // Build request
+    let messages = app.conversation.messages.clone();
+    let request = ChatCompletionRequest {
+        model: app.current_model.clone(),
+        messages,
+        reasoning_effort: app.current_effort.clone(),
+        max_tokens: None,
+        temperature: None,
+        stream: Some(true),
+    };
+
+    app.set_status("Thinking...");
+    app.awaiting_response = true;
+    app.begin_stream();
+
+    // Spawn streaming API call as a background task
+    let client = api_client.clone();
+    let tx = tx.clone();
+    let handle = tokio::spawn(async move {
+        let mut stream = Box::pin(client.chat_completion_stream(request));
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(StreamEvent::Delta { content, reasoning }) => {
+                    if content.is_some() || reasoning.is_some() {
+                        let _ = tx.send(ApiEvent::Delta { content, reasoning });
+                    }
+                }
+                Ok(StreamEvent::Done { usage }) => {
+                    let total_tokens = usage.map(|u| u.total_tokens);
+                    let _ = tx.send(ApiEvent::Done { total_tokens });
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(ApiEvent::Error(e.to_string()));
+                    return;
+                }
+            }
+        }
+        // Stream ended without Done event.
+        let _ = tx.send(ApiEvent::Done { total_tokens: None });
+    });
+    app.cancel_handle = Some(handle);
+}

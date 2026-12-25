@@ -1,0 +1,308 @@
+use crate::api::Message;
+use crate::conversation::Conversation;
+use std::collections::VecDeque;
+
+#[derive(Debug, Clone)]
+pub struct DisplayMessage {
+    pub role: String,
+    pub content: String,
+    pub reasoning: Option<String>,
+    pub stopped: bool,
+}
+
+impl DisplayMessage {
+    pub fn from_api(message: &Message) -> Self {
+        Self {
+            role: message.role.clone(),
+            content: message.content.clone(),
+            reasoning: message
+                .reasoning_content
+                .clone()
+                .or_else(|| message.reasoning.clone()),
+            stopped: false,
+        }
+    }
+
+    pub fn error(content: impl Into<String>) -> Self {
+        Self {
+            role: "error".to_string(),
+            content: content.into(),
+            reasoning: None,
+            stopped: false,
+        }
+    }
+
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".to_string(),
+            content: content.into(),
+            reasoning: None,
+            stopped: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CommandSuggest {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub usage: &'static str,
+}
+
+pub const COMMANDS: &[CommandSuggest] = &[
+    CommandSuggest {
+        name: "/help",
+        description: "Show available commands",
+        usage: "/help",
+    },
+    CommandSuggest {
+        name: "/model",
+        description: "Show or switch the model",
+        usage: "/model <name>",
+    },
+    CommandSuggest {
+        name: "/models",
+        description: "List models from the API",
+        usage: "/models",
+    },
+    CommandSuggest {
+        name: "/effort",
+        description: "Show or set reasoning effort",
+        usage: "/effort <low|medium|high|max>",
+    },
+    CommandSuggest {
+        name: "/context",
+        description: "Show or set max context window",
+        usage: "/context <tokens>",
+    },
+    CommandSuggest {
+        name: "/compact",
+        description: "Compact conversation to save context",
+        usage: "/compact",
+    },
+    CommandSuggest {
+        name: "/clear",
+        description: "Clear the conversation",
+        usage: "/clear",
+    },
+    CommandSuggest {
+        name: "/quit",
+        description: "Exit dreamcode",
+        usage: "/quit",
+    },
+];
+
+pub const SPINNER_FRAMES: &[&str] = &["|", "/", "-", "\\"];
+
+#[derive(Debug)]
+pub struct App {
+    pub messages: VecDeque<DisplayMessage>,
+    pub input: String,
+    pub input_cursor: usize,
+    pub current_model: String,
+    pub current_effort: Option<String>,
+    pub available_models: Vec<String>,
+    pub conversation: Conversation,
+    pub status: String,
+    pub should_quit: bool,
+    pub show_reasoning: bool,
+    pub scroll_offset: u16,
+    pub awaiting_response: bool,
+    // Streaming state
+    pub streaming: bool,
+    pub stream_message_index: Option<usize>,
+    // Animation
+    pub spinner_frame: usize,
+    // Slash suggestions
+    pub suggestions: Vec<CommandSuggest>,
+    pub suggestion_index: usize,
+    // Cancellation
+    pub cancel_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl App {
+    pub fn new(model: String, max_context: usize) -> Self {
+        Self {
+            messages: VecDeque::new(),
+            input: String::new(),
+            input_cursor: 0,
+            current_model: model,
+            current_effort: None,
+            available_models: Vec::new(),
+            conversation: Conversation::new(max_context),
+            status: String::new(),
+            should_quit: false,
+            show_reasoning: false, // reasoning collapsed by default
+            scroll_offset: 0,
+            awaiting_response: false,
+            streaming: false,
+            stream_message_index: None,
+            spinner_frame: 0,
+            suggestions: Vec::new(),
+            suggestion_index: 0,
+            cancel_handle: None,
+        }
+    }
+
+    pub fn add_message(&mut self, msg: DisplayMessage) {
+        self.messages.push_back(msg);
+        while self.messages.len() > 500 {
+            self.messages.pop_front();
+        }
+    }
+
+    pub fn add_user_input(&mut self, text: &str) {
+        self.add_message(DisplayMessage {
+            role: "user".to_string(),
+            content: text.to_string(),
+            reasoning: None,
+            stopped: false,
+        });
+    }
+
+    /// Start a new streaming assistant message; returns its index.
+    pub fn begin_stream(&mut self) -> usize {
+        self.add_message(DisplayMessage {
+            role: "assistant".to_string(),
+            content: String::new(),
+            reasoning: None,
+            stopped: false,
+        });
+        let idx = self.messages.len() - 1;
+        self.streaming = true;
+        self.stream_message_index = Some(idx);
+        idx
+    }
+
+    /// Append delta to the streaming message.
+    pub fn push_stream_delta(&mut self, content: Option<String>, reasoning: Option<String>) {
+        if let Some(idx) = self.stream_message_index {
+            if let Some(msg) = self.messages.get_mut(idx) {
+                if let Some(c) = content {
+                    msg.content.push_str(&c);
+                }
+                if let Some(r) = reasoning {
+                    msg.reasoning.get_or_insert_with(String::new).push_str(&r);
+                }
+            }
+        }
+    }
+
+    /// Finalize the streaming message.
+    pub fn end_stream(&mut self, stopped: bool) {
+        if let Some(idx) = self.stream_message_index {
+            if let Some(msg) = self.messages.get_mut(idx) {
+                msg.stopped = stopped;
+            }
+        }
+        self.streaming = false;
+        self.stream_message_index = None;
+        self.awaiting_response = false;
+        self.cancel_handle = None;
+    }
+
+    pub fn set_status(&mut self, status: impl Into<String>) {
+        self.status = status.into();
+    }
+
+    pub fn clear_status(&mut self) {
+        self.status.clear();
+    }
+
+    pub fn context_usage(&self) -> (usize, usize, f64) {
+        (
+            self.conversation.total_tokens,
+            self.conversation.max_context_tokens,
+            self.conversation.usage_ratio(),
+        )
+    }
+
+    pub fn tick_spinner(&mut self) {
+        self.spinner_frame = (self.spinner_frame + 1) % SPINNER_FRAMES.len();
+    }
+
+    /// Update slash suggestions based on current input.
+    pub fn update_suggestions(&mut self) {
+        if self.input.starts_with('/') && !self.input.contains(' ') {
+            let prefix = &self.input[1..];
+            self.suggestions = COMMANDS
+                .iter()
+                .filter(|c| c.name[1..].starts_with(prefix))
+                .cloned()
+                .collect();
+            self.suggestion_index = 0;
+        } else {
+            self.suggestions.clear();
+            self.suggestion_index = 0;
+        }
+    }
+
+    pub fn accept_suggestion(&mut self) {
+        if let Some(suggestion) = self.suggestions.get(self.suggestion_index).cloned() {
+            self.input = suggestion.usage.to_string();
+            self.input_cursor = self.input.len();
+            self.suggestions.clear();
+        }
+    }
+
+    pub fn handle_char(&mut self, c: char) {
+        self.input.insert(self.input_cursor, c);
+        self.input_cursor += c.len_utf8();
+        self.update_suggestions();
+    }
+
+    pub fn handle_backspace(&mut self) {
+        if self.input_cursor > 0 {
+            let prev = self.input[..self.input_cursor]
+                .char_indices()
+                .last()
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.input.remove(prev);
+            self.input_cursor = prev;
+            self.update_suggestions();
+        }
+    }
+
+    pub fn handle_delete(&mut self) {
+        if self.input_cursor < self.input.len() {
+            self.input.remove(self.input_cursor);
+            self.update_suggestions();
+        }
+    }
+
+    pub fn handle_left(&mut self) {
+        if self.input_cursor > 0 {
+            self.input_cursor = self.input[..self.input_cursor]
+                .char_indices()
+                .last()
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+        }
+    }
+
+    pub fn handle_right(&mut self) {
+        if self.input_cursor < self.input.len() {
+            self.input_cursor += self.input[self.input_cursor..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(0);
+        }
+    }
+
+    pub fn handle_home(&mut self) {
+        self.input_cursor = 0;
+    }
+
+    pub fn handle_end(&mut self) {
+        self.input_cursor = self.input.len();
+    }
+
+    pub fn take_input(&mut self) -> String {
+        let input = std::mem::take(&mut self.input);
+        self.input_cursor = 0;
+        self.suggestions.clear();
+        input
+    }
+}

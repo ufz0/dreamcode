@@ -1,0 +1,359 @@
+use anyhow::Context;
+use async_stream::stream;
+use futures_util::{Stream, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+use crate::config::Config;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Message {
+    pub role: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl Message {
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: content.into(),
+            reasoning_content: None,
+            reasoning: None,
+            name: None,
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>, reasoning: Option<String>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+            reasoning_content: reasoning.clone(),
+            reasoning,
+            name: None,
+        }
+    }
+
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".to_string(),
+            content: content.into(),
+            reasoning_content: None,
+            reasoning: None,
+            name: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub object: String,
+    pub created: i64,
+    pub owned_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelsResponse {
+    pub data: Vec<ModelInfo>,
+    pub object: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatCompletionRequest {
+    pub model: String,
+    pub messages: Vec<Message>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatCompletionResponse {
+    pub id: String,
+    pub object: String,
+    pub created: i64,
+    pub model: String,
+    pub choices: Vec<Choice>,
+    pub usage: Option<Usage>,
+    pub timings: Option<HashMap<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Choice {
+    pub index: usize,
+    pub message: Message,
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Usage {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub total_tokens: usize,
+}
+
+/// One chunk from a streaming chat completion (SSE).
+#[derive(Debug, Clone, Deserialize)]
+pub struct StreamChunk {
+    #[serde(default)]
+    pub choices: Vec<StreamChoice>,
+    pub usage: Option<Usage>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StreamChoice {
+    pub delta: StreamDelta,
+    #[allow(dead_code)]
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct StreamDelta {
+    #[allow(dead_code)]
+    pub role: Option<String>,
+    pub content: Option<String>,
+    pub reasoning_content: Option<String>,
+    pub reasoning: Option<String>,
+}
+
+/// Events emitted by the streaming API call.
+#[derive(Debug)]
+pub enum StreamEvent {
+    /// Text/reasoning delta arrived.
+    Delta {
+        content: Option<String>,
+        reasoning: Option<String>,
+    },
+    /// Stream finished; usage may be attached.
+    Done { usage: Option<Usage> },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    #[error("API error: {message} (type: {error_type})")]
+    ErrorResponse { message: String, error_type: String },
+    #[error("HTTP error: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("Request failed: {0}")]
+    Other(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Deserialize)]
+struct ErrorResponse {
+    error: ErrorDetail,
+}
+
+#[derive(Debug, Deserialize)]
+struct ErrorDetail {
+    message: String,
+    #[serde(rename = "type")]
+    error_type: String,
+}
+
+#[derive(Clone)]
+pub struct ApiClient {
+    client: reqwest::Client,
+    config: Config,
+}
+
+impl ApiClient {
+    pub fn new(config: Config) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            config,
+        }
+    }
+
+    fn auth_header(&self) -> String {
+        format!("Bearer {}", self.config.api_key)
+    }
+
+    pub async fn list_models(&self) -> Result<Vec<ModelInfo>, ApiError> {
+        let url = format!("{}/v1/models", self.config.endpoint);
+        let response = self
+            .client
+            .get(&url)
+            .header("Authorization", self.auth_header())
+            .send()
+            .await?;
+
+        let status = response.status();
+        let body = response.text().await?;
+
+        if !status.is_success() {
+            return Err(parse_error_resp(&body, status.as_u16()));
+        }
+
+        let models: ModelsResponse =
+            serde_json::from_str(&body).context("Failed to parse models response")?;
+        Ok(models.data)
+    }
+
+    pub async fn chat_completion(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, ApiError> {
+        let url = format!("{}/v1/chat/completions", self.config.endpoint);
+        let response = self
+            .client
+            .post(&url)
+            .header("Authorization", self.auth_header())
+            .header("Content-Type", "application/json")
+            .json(request)
+            .send()
+            .await?;
+
+        let status = response.status();
+        let body = response.text().await?;
+
+        if !status.is_success() {
+            return Err(parse_error_resp(&body, status.as_u16()));
+        }
+
+        let completion: ChatCompletionResponse =
+            serde_json::from_str(&body).context("Failed to parse chat completion response")?;
+        Ok(completion)
+    }
+
+    /// Streaming chat completion. Parses SSE into a stream of events.
+    pub fn chat_completion_stream(
+        &self,
+        mut request: ChatCompletionRequest,
+    ) -> impl Stream<Item = Result<StreamEvent, ApiError>> + Send {
+        request.stream = Some(true);
+        let client = self.client.clone();
+        let url = format!("{}/v1/chat/completions", self.config.endpoint);
+        let auth = self.auth_header();
+
+        stream! {
+            let response = match client
+                .post(&url)
+                .header("Authorization", auth)
+                .header("Content-Type", "application/json")
+                .header("Accept", "text/event-stream")
+                .json(&request)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    yield Err(ApiError::Http(e));
+                    return;
+                }
+            };
+
+            let status = response.status();
+            if !status.is_success() {
+                let body = response.text().await.unwrap_or_default();
+                yield Err(parse_error_resp(&body, status.as_u16()));
+                return;
+            }
+
+            let mut byte_stream = response.bytes_stream();
+            let mut buffer = String::new();
+
+            while let Some(chunk) = byte_stream.next().await {
+                let bytes = match chunk {
+                    Ok(b) => b,
+                    Err(e) => {
+                        yield Err(ApiError::Http(e));
+                        return;
+                    }
+                };
+                buffer.push_str(&String::from_utf8_lossy(&bytes));
+
+                // Parse complete SSE events (separated by a blank line).
+                while let Some(pos) = buffer.find("\n\n") {
+                    let event_text = buffer[..pos].to_string();
+                    buffer = buffer[pos + 2..].to_string();
+
+                    match parse_sse_event(&event_text) {
+                        SseParse::Event(event) => yield Ok(event),
+                        SseParse::Done => return,
+                        SseParse::Skip => {}
+                    }
+                }
+            }
+
+            // Flush any remaining buffered event.
+            let trimmed = buffer.trim();
+            if !trimmed.is_empty() {
+                if let SseParse::Event(event) = parse_sse_event(trimmed) {
+                    yield Ok(event);
+                }
+            }
+        }
+    }
+}
+
+fn parse_error_resp(body: &str, status: u16) -> ApiError {
+    if let Ok(err_resp) = serde_json::from_str::<ErrorResponse>(body) {
+        ApiError::ErrorResponse {
+            message: err_resp.error.message,
+            error_type: err_resp.error.error_type,
+        }
+    } else {
+        ApiError::ErrorResponse {
+            message: format!("HTTP {}: {}", status, body),
+            error_type: "http_error".to_string(),
+        }
+    }
+}
+
+enum SseParse {
+    Event(StreamEvent),
+    Done,
+    Skip,
+}
+
+fn parse_sse_event(text: &str) -> SseParse {
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(data) = line.strip_prefix("data:") {
+            let data = data.trim();
+            if data == "[DONE]" {
+                return SseParse::Done;
+            }
+            let chunk: StreamChunk = match serde_json::from_str(data) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+
+            if chunk.choices.is_empty() {
+                // Usage-only final chunk.
+                if chunk.usage.is_some() {
+                    return SseParse::Event(StreamEvent::Done { usage: chunk.usage });
+                }
+                return SseParse::Skip;
+            }
+
+            let choice = &chunk.choices[0];
+            let reasoning = choice
+                .delta
+                .reasoning_content
+                .clone()
+                .or_else(|| choice.delta.reasoning.clone());
+
+            if choice.delta.content.is_some() || reasoning.is_some() {
+                return SseParse::Event(StreamEvent::Delta {
+                    content: choice.delta.content.clone(),
+                    reasoning,
+                });
+            }
+            // Finish-reason chunk or empty delta: no displayable content.
+            return SseParse::Skip;
+        }
+    }
+    SseParse::Skip
+}

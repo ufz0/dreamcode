@@ -1,0 +1,32 @@
+[package]
+name = "dreamcode"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# TUI
+ratatui = "0.29"
+crossterm = "0.28"
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+# HTTP client
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"] }
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+# Config
+toml = "0.8"
+dirs = "5"
+# Error handling
+anyhow = "1"
+thiserror = "2"
+# CLI args
+clap = { version = "4", features = ["derive"] }
+# Utilities
+futures-util = "0.3"
+async-stream = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = true
