@@ -21,11 +21,14 @@ fn user_text_style() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
+const MAX_VISIBLE_SUGGESTIONS: usize = 5;
+
 pub fn render(f: &mut Frame, app: &mut App) {
     let suggestions_height = if app.suggestions.is_empty() {
         0
     } else {
-        (app.suggestions.len() as u16 + 1).min(6) // up to 5 suggestions + header
+        // Header + up to MAX_VISIBLE_SUGGESTIONS entries.
+        app.suggestions.len().min(MAX_VISIBLE_SUGGESTIONS) as u16 + 1
     };
 
     let chunks = Layout::default()
@@ -165,19 +168,33 @@ fn render_suggestions(f: &mut Frame, app: &App, area: Rect) {
     if app.suggestions.is_empty() {
         return;
     }
+    let len = app.suggestions.len();
+    let visible = MAX_VISIBLE_SUGGESTIONS.min(len);
+    let selected = app.suggestion_index.min(len - 1);
+
+    // Scroll the window so the selected entry stays visible.
+    let mut start = selected.saturating_sub(visible - 1);
+    start = start.min(len.saturating_sub(visible));
+    let end = (start + visible).min(len);
+
     let mut lines: Vec<Line> = Vec::new();
+    let range_info = if len > visible {
+        format!(" [{}-{}/{}]", start + 1, end, len)
+    } else {
+        String::new()
+    };
     lines.push(Line::from(vec![Span::styled(
-        " Commands (tab to complete, enter to run):",
+        format!(" Commands{} (tab to complete, enter to run):", range_info),
         Style::default().fg(MUTED).add_modifier(Modifier::DIM),
     )]));
-    for (i, suggestion) in app.suggestions.iter().enumerate() {
-        let selected = i == app.suggestion_index;
-        let style = if selected {
+    for (i, suggestion) in app.suggestions.iter().enumerate().skip(start).take(visible) {
+        let is_selected = i == selected;
+        let style = if is_selected {
             Style::default().fg(ACCENT)
         } else {
             Style::default().fg(MUTED)
         };
-        let marker = if selected { "> " } else { "  " };
+        let marker = if is_selected { "> " } else { "  " };
         lines.push(Line::from(vec![
             Span::styled(marker, style),
             Span::styled(format!("{:<12}", suggestion.name), style),
