@@ -152,6 +152,10 @@ pub struct App {
     pub show_tool_results: bool,
     pub scroll_offset: u16,
     pub max_scroll: u16,
+    /// When true, the view follows new content and stays stuck to the
+    /// bottom. Scrolling up releases it; scrolling back to the bottom
+    /// re-enables it.
+    pub follow_bottom: bool,
     pub awaiting_response: bool,
     // Streaming state
     pub streaming: bool,
@@ -186,6 +190,7 @@ impl App {
             show_tool_results: false, // tool results collapsed by default
             scroll_offset: 0,
             max_scroll: 0,
+            follow_bottom: true,
             awaiting_response: false,
             streaming: false,
             stream_message_index: None,

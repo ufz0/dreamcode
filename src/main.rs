@@ -124,7 +124,7 @@ async fn main() -> Result<()> {
     app.current_effort = config.default_reasoning_effort.clone();
 
     // Add welcome message
-    let working_dir  = std::env::current_dir()
+    let working_dir = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "?".to_string());
     app.add_message(DisplayMessage::system(format!(
@@ -399,6 +399,7 @@ async fn handle_key_event(
             // Resume a generation stopped with Esc.
             if app.can_resume() && app.prepare_resume() {
                 app.awaiting_response = true;
+                app.follow_bottom = true;
                 app.set_status("Resuming...");
                 let handle = spawn_agent_turn(
                     api_client.clone(),
@@ -459,8 +460,10 @@ async fn handle_key_event(
                     app.suggestion_index -= 1;
                 }
             } else {
-                // Inverted: Up shows older content.
+                // Inverted: Up shows older content. Scrolling up releases
+                // bottom-following.
                 app.scroll_offset = app.scroll_offset.saturating_sub(1);
+                app.follow_bottom = app.scroll_offset >= app.max_scroll;
             }
         }
         KeyCode::Down => {
@@ -469,8 +472,10 @@ async fn handle_key_event(
                     app.suggestion_index += 1;
                 }
             } else {
-                // Down shows newer content, clamped so it never runs infinite.
+                // Down shows newer content, clamped so it never runs
+                // infinite. Reaching the bottom re-enables following.
                 app.scroll_offset = (app.scroll_offset + 1).min(app.max_scroll);
+                app.follow_bottom = app.scroll_offset >= app.max_scroll;
             }
         }
         KeyCode::Char(c) => app.handle_char(c),
@@ -512,6 +517,7 @@ async fn handle_submit(
                     // Redraw a genuinely fresh chat in the TUI.
                     app.messages.clear();
                     app.scroll_offset = 0;
+                    app.follow_bottom = true;
                     app.add_message(DisplayMessage::system("New chat started."));
                 }
                 if input == "/quit" || input == "/exit" {
@@ -597,6 +603,8 @@ async fn send_to_api(
 
     app.set_status("Thinking...");
     app.awaiting_response = true;
+    // A new turn means you want to see it play out: follow the bottom.
+    app.follow_bottom = true;
 
     let handle = spawn_agent_turn(
         api_client.clone(),

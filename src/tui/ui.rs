@@ -242,11 +242,17 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
         lines.push(Line::from(""));
     }
 
-    // Clamp scrolling to the available content so it never goes infinite.
+    // Auto-scroll: while following, stick to the bottom so new content
+    // (streaming, expanded reasoning) stays visible. Once the user scrolls
+    // up, keep their position; if content shrinks back to fit, resume
+    // following.
     let max_scroll = lines.len().saturating_sub(inner.height as usize);
     app.max_scroll = max_scroll.min(u16::MAX as usize) as u16;
-    if app.scroll_offset > app.max_scroll {
+    if app.follow_bottom {
         app.scroll_offset = app.max_scroll;
+    } else if app.scroll_offset > app.max_scroll {
+        app.scroll_offset = app.max_scroll;
+        app.follow_bottom = true;
     }
 
     let paragraph = Paragraph::new(lines)
