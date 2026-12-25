@@ -189,12 +189,25 @@ fn render_suggestions(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_input(f: &mut Frame, app: &App, area: Rect) {
-    let mut spans = vec![Span::styled("› ", Style::default().fg(ACCENT))];
-    spans.push(Span::styled(
-        app.input.clone(),
-        Style::default().fg(Color::Reset),
-    ));
-    if !app.ghost.is_empty() {
+    let prefix = "› ";
+    let prefix_width = 2u16; // '›' and space are single-width
+    let available = (area.width as usize)
+        .saturating_sub(prefix_width as usize)
+        .max(1);
+
+    let cursor_chars = app.input[..app.input_cursor].chars().count();
+    let total_chars = app.input.chars().count();
+
+    // Horizontal scroll so the cursor always stays visible.
+    let offset = cursor_chars.saturating_sub(available - 1).min(total_chars);
+    let visible: String = app.input.chars().skip(offset).collect();
+
+    let mut spans = vec![Span::styled(
+        prefix.to_string(),
+        Style::default().fg(ACCENT),
+    )];
+    spans.push(Span::styled(visible, Style::default().fg(Color::Reset)));
+    if !app.ghost.is_empty() && offset == 0 {
         spans.push(Span::styled(
             app.ghost.clone(),
             Style::default().fg(MUTED).add_modifier(Modifier::DIM),
@@ -202,6 +215,11 @@ fn render_input(f: &mut Frame, app: &App, area: Rect) {
     }
     let paragraph = Paragraph::new(Line::from(spans));
     f.render_widget(paragraph, area);
+
+    // Show the terminal cursor at the input position.
+    let cursor_x = area.x + prefix_width + (cursor_chars - offset) as u16;
+    let cursor_x = cursor_x.min(area.x + area.width.saturating_sub(1));
+    f.set_cursor_position((cursor_x, area.y));
 }
 
 fn render_status(f: &mut Frame, app: &App, area: Rect) {
