@@ -401,6 +401,7 @@ async fn handle_key_event(
                     tx.clone(),
                     app.current_model.clone(),
                     app.current_effort.clone(),
+                    app.goal.clone(),
                     app.conversation.messages.clone(),
                 );
                 app.cancel_handle = Some(handle);
@@ -486,6 +487,7 @@ async fn handle_submit(
         let ctx = commands::CommandContext {
             current_model: app.current_model.clone(),
             current_effort: app.current_effort.clone(),
+            current_goal: app.goal.clone(),
             max_context_tokens: app.conversation.max_context_tokens,
             available_models: app.available_models.clone(),
             available_efforts: vec![
@@ -529,6 +531,15 @@ async fn handle_submit(
 fn apply_command_effect(input: &str, response: &str, app: &mut App) {
     let parts: Vec<&str> = input.split_whitespace().collect();
     let arg = parts.get(1).copied();
+
+    if input == "/goal clear" {
+        app.goal = None;
+    } else if let Some(objective) = input.strip_prefix("/goal ") {
+        let objective = objective.trim();
+        if !objective.is_empty() {
+            app.goal = Some(objective.to_string());
+        }
+    }
 
     if response.contains("Model changed to:") {
         if let Some(model) = arg {
@@ -588,6 +599,7 @@ async fn send_to_api(
         tx.clone(),
         app.current_model.clone(),
         app.current_effort.clone(),
+        app.goal.clone(),
         app.conversation.messages.clone(),
     );
     app.cancel_handle = Some(handle);
@@ -600,6 +612,7 @@ fn spawn_agent_turn(
     tx: mpsc::UnboundedSender<ApiEvent>,
     model: String,
     effort: Option<String>,
+    goal: Option<String>,
     initial_messages: Vec<Message>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -609,9 +622,16 @@ fn spawn_agent_turn(
         for _ in 0..MAX_TOOL_ITERATIONS {
             let _ = tx.send(ApiEvent::BeginStream);
 
+            // The session goal is injected as a system message so the model
+            // always sees it, without polluting the stored history.
+            let mut request_messages = messages.clone();
+            if let Some(goal) = &goal {
+                request_messages.insert(0, Message::system(format!("[Session goal: {}]", goal)));
+            }
+
             let request = ChatCompletionRequest {
                 model: model.clone(),
-                messages: messages.clone(),
+                messages: request_messages,
                 reasoning_effort: effort.clone(),
                 max_tokens: None,
                 temperature: None,

@@ -94,6 +94,11 @@ pub const COMMANDS: &[CommandSuggest] = &[
         usage: "/context <tokens>",
     },
     CommandSuggest {
+        name: "/goal",
+        description: "Set or show the session goal",
+        usage: "/goal <objective>",
+    },
+    CommandSuggest {
         name: "/compact",
         description: "Compact conversation to save context",
         usage: "/compact",
@@ -119,6 +124,7 @@ pub struct App {
     pub input_cursor: usize,
     pub current_model: String,
     pub current_effort: Option<String>,
+    pub goal: Option<String>,
     pub available_models: Vec<String>,
     pub conversation: Conversation,
     pub status: String,
@@ -150,6 +156,7 @@ impl App {
             input_cursor: 0,
             current_model: model,
             current_effort: None,
+            goal: None,
             available_models: Vec::new(),
             conversation: Conversation::new(max_context),
             status: String::new(),

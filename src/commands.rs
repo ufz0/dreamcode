@@ -11,6 +11,7 @@ pub enum CommandResult {
 pub struct CommandContext {
     pub current_model: String,
     pub current_effort: Option<String>,
+    pub current_goal: Option<String>,
     pub max_context_tokens: usize,
     pub available_models: Vec<String>,
     pub available_efforts: Vec<String>,
@@ -36,6 +37,30 @@ pub fn handle_command(input: &str, ctx: &CommandContext) -> CommandResult {
         "/compact" => CommandResult::Handled {
             messages: vec![Message::system("[Compacting conversation...]")],
         },
+        "/goal" => {
+            if args.is_empty() {
+                let text = match &ctx.current_goal {
+                    Some(goal) => format!(
+                        "Current goal: {}\n\nUsage: /goal <objective> to change it, /goal clear to remove it.",
+                        goal
+                    ),
+                    None =>
+                        "No goal set.\n\nUsage: /goal <objective> to set a session goal, /goal clear to remove it."
+                            .to_string(),
+                };
+                CommandResult::Handled {
+                    messages: vec![Message::system(text)],
+                }
+            } else if args[0] == "clear" {
+                CommandResult::Handled {
+                    messages: vec![Message::system("[Goal cleared]")],
+                }
+            } else {
+                CommandResult::Handled {
+                    messages: vec![Message::system(format!("[Goal set: {}]", args.join(" ")))],
+                }
+            }
+        }
         "/quit" | "/exit" => CommandResult::Quit,
         "/model" => {
             if args.is_empty() {
@@ -150,6 +175,7 @@ Available commands:
   /models            List available models
   /effort [level]    Show or set reasoning effort (low, medium, high, max)
   /context [tokens]  Show or set max context window
+  /goal [objective]  Set or show the session goal (/goal clear removes it)
   /clear             Clear the conversation
   /compact           Compact the conversation to save context
   /quit, /exit       Exit dreamcode

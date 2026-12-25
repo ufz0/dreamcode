@@ -2,18 +2,24 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Wrap},
+    widgets::{Block, Borders, Paragraph, Wrap},
     Frame,
 };
 
 use super::app::{App, SPINNER_FRAMES};
 
 // Design tokens (terminal-safe palette).
-// One warm accent (amber) for prompts and active indicators;
-// everything else is quiet: default fg for content, dim gray for metadata.
+// Amber accent + deep purple header + slate panels give the TUI structure
+// instead of a bare minimal look.
 const ACCENT: Color = Color::Indexed(214); // amber
+const HEADER_BG: Color = Color::Indexed(53); // deep purple
+const PANEL_BG: Color = Color::Indexed(236); // dark slate
+const BORDER: Color = Color::Indexed(240); // muted gray border
+const TEXT_DIM: Color = Color::Indexed(250); // light gray for bars
 const MUTED: Color = Color::DarkGray;
 const ERROR: Color = Color::Red;
+
+const MAX_VISIBLE_SUGGESTIONS: usize = 5;
 
 fn user_text_style() -> Style {
     Style::default()
@@ -21,35 +27,67 @@ fn user_text_style() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-const MAX_VISIBLE_SUGGESTIONS: usize = 5;
-
 pub fn render(f: &mut Frame, app: &mut App) {
     let suggestions_height = if app.suggestions.is_empty() {
         0
     } else {
-        // Header + up to MAX_VISIBLE_SUGGESTIONS entries.
-        app.suggestions.len().min(MAX_VISIBLE_SUGGESTIONS) as u16 + 1
+        // Header line + visible entries + top/bottom borders.
+        app.suggestions.len().min(MAX_VISIBLE_SUGGESTIONS) as u16 + 3
     };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(0), // messages
+            Constraint::Length(1), // header bar
+            Constraint::Min(0),    // messages
             Constraint::Length(suggestions_height),
-            Constraint::Length(1), // input
-            Constraint::Length(1), // status
+            Constraint::Length(3), // input (bordered)
+            Constraint::Length(1), // status bar
         ])
         .split(f.area());
 
-    render_messages(f, app, chunks[0]);
+    render_header(f, app, chunks[0]);
+    render_messages(f, app, chunks[1]);
     if suggestions_height > 0 {
-        render_suggestions(f, app, chunks[1]);
+        render_suggestions(f, app, chunks[2]);
     }
-    render_input(f, app, chunks[2]);
-    render_status(f, app, chunks[3]);
+    render_input(f, app, chunks[3]);
+    render_status(f, app, chunks[4]);
+}
+
+fn render_header(f: &mut Frame, app: &App, area: Rect) {
+    let mut spans = vec![
+        Span::styled(
+            " dreamcode ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" | model: {}", app.current_model),
+            Style::default().fg(TEXT_DIM),
+        ),
+    ];
+    if let Some(goal) = &app.goal {
+        let truncated: String = goal.chars().take(40).collect();
+        let suffix = if goal.chars().count() > 40 { "..." } else { "" };
+        spans.push(Span::styled(
+            format!(" | goal: {}{}", truncated, suffix),
+            Style::default().fg(TEXT_DIM),
+        ));
+    }
+    let paragraph =
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(HEADER_BG).fg(TEXT_DIM));
+    f.render_widget(paragraph, area);
 }
 
 fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BORDER))
+        .title(" Conversation ")
+        .title_style(Style::default().fg(MUTED));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
     let mut lines: Vec<Line> = Vec::new();
 
     for msg in &app.messages {
@@ -60,10 +98,13 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
                     Style::default().fg(ACCENT).add_modifier(Modifier::DIM),
                 )]));
                 for line in msg.content.lines() {
-                    lines.push(Line::from(vec![Span::styled(
-                        line.to_string(),
-                        user_text_style(),
-                    )]));
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            "│ ",
+                            Style::default().fg(ACCENT).add_modifier(Modifier::DIM),
+                        ),
+                        Span::styled(line.to_string(), user_text_style()),
+                    ]));
                 }
             }
             "assistant" => {
@@ -152,7 +193,7 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
     }
 
     // Clamp scrolling to the available content so it never goes infinite.
-    let max_scroll = lines.len().saturating_sub(area.height as usize);
+    let max_scroll = lines.len().saturating_sub(inner.height as usize);
     app.max_scroll = max_scroll.min(u16::MAX as usize) as u16;
     if app.scroll_offset > app.max_scroll {
         app.scroll_offset = app.max_scroll;
@@ -161,13 +202,21 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
     let paragraph = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .scroll((app.scroll_offset, 0));
-    f.render_widget(paragraph, area);
+    f.render_widget(paragraph, inner);
 }
 
 fn render_suggestions(f: &mut Frame, app: &App, area: Rect) {
     if app.suggestions.is_empty() {
         return;
     }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BORDER))
+        .title(" Commands ")
+        .title_style(Style::default().fg(MUTED));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
     let len = app.suggestions.len();
     let visible = MAX_VISIBLE_SUGGESTIONS.min(len);
     let selected = app.suggestion_index.min(len - 1);
@@ -184,7 +233,7 @@ fn render_suggestions(f: &mut Frame, app: &App, area: Rect) {
         String::new()
     };
     lines.push(Line::from(vec![Span::styled(
-        format!(" Commands{} (tab to complete, enter to run):", range_info),
+        format!("{} (tab: complete, enter: run):", range_info),
         Style::default().fg(MUTED).add_modifier(Modifier::DIM),
     )]));
     for (i, suggestion) in app.suggestions.iter().enumerate().skip(start).take(visible) {
@@ -202,13 +251,21 @@ fn render_suggestions(f: &mut Frame, app: &App, area: Rect) {
         ]));
     }
     let paragraph = Paragraph::new(lines);
-    f.render_widget(paragraph, area);
+    f.render_widget(paragraph, inner);
 }
 
 fn render_input(f: &mut Frame, app: &App, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title(" Input ")
+        .title_style(Style::default().fg(MUTED));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
     let prefix = "› ";
     let prefix_width = 2u16; // '›' and space are single-width
-    let available = (area.width as usize)
+    let available = (inner.width as usize)
         .saturating_sub(prefix_width as usize)
         .max(1);
 
@@ -231,12 +288,12 @@ fn render_input(f: &mut Frame, app: &App, area: Rect) {
         ));
     }
     let paragraph = Paragraph::new(Line::from(spans));
-    f.render_widget(paragraph, area);
+    f.render_widget(paragraph, inner);
 
     // Show the terminal cursor at the input position.
-    let cursor_x = area.x + prefix_width + (cursor_chars - offset) as u16;
-    let cursor_x = cursor_x.min(area.x + area.width.saturating_sub(1));
-    f.set_cursor_position((cursor_x, area.y));
+    let cursor_x = inner.x + prefix_width + (cursor_chars - offset) as u16;
+    let cursor_x = cursor_x.min(inner.x + inner.width.saturating_sub(1));
+    f.set_cursor_position((cursor_x, inner.y));
 }
 
 fn render_status(f: &mut Frame, app: &App, area: Rect) {
@@ -251,25 +308,25 @@ fn render_status(f: &mut Frame, app: &App, area: Rect) {
             format!(" {} working", frame),
             Style::default().fg(ACCENT),
         ));
-        spans.push(Span::styled("  esc to stop", Style::default().fg(MUTED)));
+        spans.push(Span::styled("  esc to stop", Style::default().fg(TEXT_DIM)));
     } else {
         spans.push(Span::styled(
             format!("{} ", app.current_model),
-            Style::default().fg(MUTED),
+            Style::default().fg(TEXT_DIM),
         ));
         spans.push(Span::styled(
             format!(
                 "| effort: {} ",
                 app.current_effort.as_deref().unwrap_or("auto")
             ),
-            Style::default().fg(MUTED),
+            Style::default().fg(TEXT_DIM),
         ));
         let ctx_color = if ratio > 0.9 {
             ERROR
         } else if ratio > 0.7 {
             Color::Yellow
         } else {
-            MUTED
+            TEXT_DIM
         };
         spans.push(Span::styled(
             format!("| context: {}/{} ({}%) ", used, total, context_pct),
@@ -277,7 +334,7 @@ fn render_status(f: &mut Frame, app: &App, area: Rect) {
         ));
         spans.push(Span::styled(
             "| ctrl+o: details ",
-            Style::default().fg(MUTED),
+            Style::default().fg(TEXT_DIM),
         ));
         if app.can_resume() {
             spans.push(Span::styled(
@@ -290,10 +347,11 @@ fn render_status(f: &mut Frame, app: &App, area: Rect) {
     if !app.status.is_empty() {
         spans.push(Span::styled(
             format!("| {}", app.status),
-            Style::default().fg(MUTED),
+            Style::default().fg(TEXT_DIM),
         ));
     }
 
-    let paragraph = Paragraph::new(Line::from(spans));
+    let paragraph =
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(PANEL_BG).fg(TEXT_DIM));
     f.render_widget(paragraph, area);
 }
